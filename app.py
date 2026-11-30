@@ -328,6 +328,21 @@ def is_photorealistic_face(rgb_crop: np.ndarray) -> bool:
     return True
 
 
+@st.dialog("Please upload a real photo")
+def show_biometric_upload_dialog(image_bytes: bytes):
+    """Explain why stylized or non-photographic images cannot be scanned."""
+    st.image(image_bytes, use_container_width=True)
+    st.markdown(
+        "This image looks illustrated, heavily edited, or otherwise outside the "
+        "biometric photo check. **DeepGuard focuses on real human biometric "
+        "details**, such as skin texture and facial features, so it cannot give "
+        "a reliable result for this image. Please upload an unfiltered photo "
+        "of a real person."
+    )
+    if st.button("Got it", type="primary", use_container_width=True):
+        st.rerun()
+
+
 def compute_fft_spectrum(rgb_face: np.ndarray):
     """Generates a 2D FFT log-magnitude spectrum to expose GAN grid artifacts."""
     gray = cv2.cvtColor(rgb_face, cv2.COLOR_RGB2GRAY)
@@ -667,12 +682,13 @@ with tab_check:
             res = run_full_scan(uploaded_file.name, raw_bytes, fusion_alpha, num_frames, threshold)
 
         if res["error"] in ["no_biometric_face", "no_biometric_video"]:
+            if res["is_image"]:
+                show_biometric_upload_dialog(raw_bytes)
+                st.stop()
+
             col_nf1, col_nf2 = st.columns([1.0, 1.4], gap="large")
             with col_nf1:
-                if res["is_image"]:
-                    st.image(raw_bytes, use_container_width=True)
-                else:
-                    st.video(raw_bytes)
+                st.video(raw_bytes)
             with col_nf2:
                 st.markdown("""
                 <div class="verdict-card verdict-scope">
