@@ -608,7 +608,7 @@ def run_full_scan(file_name: str, raw_bytes: bytes, fusion_alpha: float, num_fra
     elif is_image:
         suggestions.append("For biometric analysis, upload an original camera photo with a clear, unobstructed face. A low AI-risk score is not proof of authenticity.")
     elif confidence_pct < 75:
-        suggestions.append("Because confidence is moderate, open **Side-by-Side A/B Comparator** and compare this file against a verified real clip of the same person.")
+        suggestions.append("Because confidence is moderate, use the **Batch Multi-File Triage** tab to scan this file alongside verified real and fake samples.")
         suggestions.append("If this video was forwarded on WhatsApp or Instagram, try switching to the **WhatsApp / Social Media** preset in the settings bar above.")
     elif is_fake:
         suggestions.append("Check the **Grad-CAM Heatmap** below—red glow around the mouth, nose bridge, or jawline confirms where synthetic face-blending occurred.")
@@ -728,9 +728,9 @@ with st.expander("⚙️ Detection Sensitivity Settings & 1-Click Presets", expa
             "• **Decrease (e.g., 4–6):** Gives a near-instant scan for longer videos."
         )
 
-tab_check, tab_compare, tab_history, tab_learn = st.tabs([
+tab_check, tab_batch, tab_history, tab_learn = st.tabs([
     "🔍  Media Scanner",
-    "⚖️  Side-by-Side A/B Comparator",
+    "🗂️  Batch Multi-File Triage",
     "📊  Scan History & Report",
     "🎓  How It Works (Viva Guide)",
 ])
@@ -930,71 +930,122 @@ with tab_check:
                 st.info("No audible speech stream found in this file.")
 
 # ==============================================================================
-# TAB 2: SIDE-BY-SIDE A/B MEDIA COMPARATOR
+# TAB 2: BATCH MULTI-FILE TRIAGE SCANNER
 # ==============================================================================
-with tab_compare:
-    st.subheader("⚖️ Side-by-Side Real vs. Deepfake Comparator")
-    st.write("Upload two human media files next to each other (for example, an original clip on the left and a suspected deepfake on the right) to compare their clues directly.")
+with tab_batch:
+    st.subheader("🗂️ Batch Multi-File Triage Scanner (Bulk Evidence Dropzone)")
+    st.write(
+        "Drag and drop 5 to 20 files at once (e.g., WhatsApp forwards, suspect videos, or voice notes) into one dropzone. "
+        "DeepGuard processes the whole batch automatically and ranks them from highest AI Risk to lowest."
+    )
 
-    comp_col1, comp_col2 = st.columns(2, gap="large")
+    batch_files = st.file_uploader(
+        "Drop multiple media files here (.mp4, .mov, .avi, .wav, .mp3, .jpg, .png)",
+        type=["mp4", "mov", "avi", "wav", "mp3", "jpg", "jpeg", "png"],
+        accept_multiple_files=True,
+        key="batch_triage_uploader",
+    )
 
-    with comp_col1:
-        st.markdown("### 📁 Media A (e.g., Original / Real)")
-        file_a = st.file_uploader("Upload Media A", type=["mp4", "mov", "avi", "wav", "mp3", "jpg", "jpeg", "png"], key="comp_a")
-        if file_a is not None:
-            bytes_a = file_a.read()
-            res_a = run_full_scan(file_a.name, bytes_a, fusion_alpha, num_frames, threshold)
-            if res_a["error"] == "non_photographic":
-                st.error("🎨 Illustrated / synthetic media detected in Media A; it is not classified as authentic biometric media.")
-            elif res_a["error"] in ["no_biometric_face", "no_biometric_video"]:
-                st.warning("⚠️ Media A did not pass the biometric input check. Please upload a clear camera photo, human video, or voice clip.")
-            elif res_a["error"] is None:
-                if res_a["is_image"]:
-                    st.info(f"Image model score: {res_a['final_prob']*100:.1f}% AI risk. This score does not confirm photo authenticity.")
-                elif res_a["is_fake"]:
-                    st.error(f"🚨 AI-Generated ({res_a['confidence_pct']:.1f}% Confidence | Risk: {res_a['final_prob']*100:.1f}%)")
+    if batch_files:
+        if st.button(f"🚀 Run Batch Triage ({len(batch_files)} Files)", type="primary"):
+            triage_rows = []
+            progress_bar = st.progress(0, text="Initializing bulk forensic scan...")
+
+            for idx, b_file in enumerate(batch_files):
+                progress_bar.progress(
+                    (idx + 1) / len(batch_files),
+                    text=f"Scanning ({idx + 1}/{len(batch_files)}): {b_file.name}",
+                )
+                b_bytes = b_file.read()
+                b_res = run_full_scan(b_file.name, b_bytes, fusion_alpha, num_frames, threshold)
+
+                if b_res.get("error"):
+                    err_code = b_res["error"]
+                    if err_code == "non_photographic":
+                        status_label = "🎨 Non-Photographic / Poster"
+                    elif err_code in ["no_biometric_face", "no_biometric_video"]:
+                        status_label = "⚠️ Out-of-Domain (No Face)"
+                    elif err_code == "silent":
+                        status_label = "🔇 Silent Audio"
+                    else:
+                        status_label = "❌ Unreadable Media"
+
+                    triage_rows.append({
+                        "Priority Rank": 999,
+                        "File Name": b_file.name,
+                        "Type": b_file.name.split(".")[-1].upper(),
+                        "AI Risk Score": -1.0,
+                        "AI Risk %": "N/A",
+                        "Face AI %": "—",
+                        "Voice AI %": "—",
+                        "Triage Verdict": status_label,
+                        "SHA-256": b_res.get("sha256", "—"),
+                    })
                 else:
-                    st.success(f"✅ Authentic Real ({res_a['confidence_pct']:.1f}% Confidence | Risk: {res_a['final_prob']*100:.1f}%)")
-                for fact in res_a["facts"]:
-                    st.markdown(f"- {fact}", unsafe_allow_html=True)
-                if res_a["cam_overlays"]:
-                    _, p_a, orig_a, ov_a = res_a["cam_overlays"][0]
-                    st.image([orig_a, ov_a], caption=["Face A", f"Heatmap ({p_a*100:.1f}% AI)"], width=220)
-                elif res_a["log_mel_img"] is not None:
-                    fig_a = plot_dune_spectrogram(res_a["log_mel_img"])
-                    st.pyplot(fig_a)
-                    plt.close(fig_a)
-            else:
-                st.warning("Could not extract audible speech or human faces from Media A.")
+                    risk_pct = round(b_res["final_prob"] * 100, 1)
+                    if b_res["is_image"]:
+                        verdict_str = "🚨 HIGH AI SCORE (Photo)" if b_res["is_fake"] else "ℹ️ LOW AI SCORE (Photo)"
+                    elif b_res["is_fake"]:
+                        verdict_str = "🚨 HIGH RISK (AI-Generated)"
+                    elif risk_pct >= (threshold * 100 - 15):
+                        verdict_str = "⚠️ REVIEW (Borderline)"
+                    else:
+                        verdict_str = "✅ AUTHENTIC (Likely Real)"
 
-    with comp_col2:
-        st.markdown("### 📁 Media B (e.g., Suspected Deepfake)")
-        file_b = st.file_uploader("Upload Media B", type=["mp4", "mov", "avi", "wav", "mp3", "jpg", "jpeg", "png"], key="comp_b")
-        if file_b is not None:
-            bytes_b = file_b.read()
-            res_b = run_full_scan(file_b.name, bytes_b, fusion_alpha, num_frames, threshold)
-            if res_b["error"] == "non_photographic":
-                st.error("🎨 Illustrated / synthetic media detected in Media B; it is not classified as authentic biometric media.")
-            elif res_b["error"] in ["no_biometric_face", "no_biometric_video"]:
-                st.warning("⚠️ Media B did not pass the biometric input check. Please upload a clear camera photo, human video, or voice clip.")
-            elif res_b["error"] is None:
-                if res_b["is_image"]:
-                    st.info(f"Image model score: {res_b['final_prob']*100:.1f}% AI risk. This score does not confirm photo authenticity.")
-                elif res_b["is_fake"]:
-                    st.error(f"🚨 AI-Generated ({res_b['confidence_pct']:.1f}% Confidence | Risk: {res_b['final_prob']*100:.1f}%)")
-                else:
-                    st.success(f"✅ Authentic Real ({res_b['confidence_pct']:.1f}% Confidence | Risk: {res_b['final_prob']*100:.1f}%)")
-                for fact in res_b["facts"]:
-                    st.markdown(f"- {fact}", unsafe_allow_html=True)
-                if res_b["cam_overlays"]:
-                    _, p_b, orig_b, ov_b = res_b["cam_overlays"][0]
-                    st.image([orig_b, ov_b], caption=["Face B", f"Heatmap ({p_b*100:.1f}% AI)"], width=220)
-                elif res_b["log_mel_img"] is not None:
-                    fig_b = plot_dune_spectrogram(res_b["log_mel_img"])
-                    st.pyplot(fig_b)
-                    plt.close(fig_b)
-            else:
-                st.warning("Could not extract audible speech or human faces from Media B.")
+                    triage_rows.append({
+                        "Priority Rank": 0,
+                        "File Name": b_file.name,
+                        "Type": "Photo" if b_res["is_image"] else ("Video" if b_res["is_video"] else "Audio"),
+                        "AI Risk Score": risk_pct,
+                        "AI Risk %": f"{risk_pct:.1f}%",
+                        "Face AI %": f"{b_res['v_prob']*100:.1f}%" if b_res["v_prob"] is not None else "—",
+                        "Voice AI %": f"{b_res['a_prob']*100:.1f}%" if b_res["a_prob"] is not None else "—",
+                        "Triage Verdict": verdict_str,
+                        "SHA-256": b_res["sha256"],
+                    })
+
+            progress_bar.empty()
+
+            df_triage = pd.DataFrame(triage_rows).sort_values(
+                by="AI Risk Score", ascending=False
+            ).reset_index(drop=True)
+            df_triage["Priority Rank"] = df_triage.index + 1
+
+            valid_df = df_triage[df_triage["AI Risk Score"] >= 0]
+            high_risk_count = int((valid_df["AI Risk Score"] >= threshold * 100).sum())
+            clean_count = int((valid_df["AI Risk Score"] < threshold * 100).sum())
+            skipped_count = int((df_triage["AI Risk Score"] < 0).sum())
+
+            k1, k2, k3, k4 = st.columns(4)
+            k1.metric("Total Files Scanned", len(df_triage))
+            k2.metric("🚨 Flagged High Risk", high_risk_count)
+            k3.metric("✅ Low Risk / Authentic", clean_count)
+            k4.metric("⚠️ Out-of-Domain / Skipped", skipped_count)
+
+            def highlight_triage_row(row):
+                v = row["Triage Verdict"]
+                if "HIGH" in v:
+                    return ["background-color: rgba(239, 68, 68, 0.24)"] * len(row)
+                elif "REVIEW" in v or "Out-of-Domain" in v or "Poster" in v:
+                    return ["background-color: rgba(245, 158, 11, 0.18)"] * len(row)
+                elif "AUTHENTIC" in v or "LOW AI" in v:
+                    return ["background-color: rgba(56, 189, 248, 0.14)"] * len(row)
+                return [""] * len(row)
+
+            display_cols = [
+                "Priority Rank", "File Name", "Type", "AI Risk %",
+                "Face AI %", "Voice AI %", "Triage Verdict", "SHA-256"
+            ]
+            styled_df = df_triage[display_cols].style.apply(highlight_triage_row, axis=1)
+            st.dataframe(styled_df, use_container_width=True, hide_index=True)
+
+            batch_csv = df_triage[display_cols].to_csv(index=False).encode("utf-8")
+            st.download_button(
+                "⬇️ Download Batch Triage Leaderboard (CSV)",
+                data=batch_csv,
+                file_name=f"deepguard_batch_triage_{datetime.now().strftime('%H%M%S')}.csv",
+                mime="text/csv",
+            )
 
 # ==============================================================================
 # TAB 3: SCAN HISTORY & REPORT
@@ -1021,18 +1072,18 @@ with tab_learn:
     st.header("🎓 Deep Learning Architecture & Viva Reference")
     st.markdown("""
     ### 1. Spatial Stream — EfficientNet-B0 (Video & Photos)
-    * **Compound Scaling:** Balances network depth ($d$), channel width ($w$), and resolution ($r$) simultaneously (~4.0M parameters) for rapid CPU inference.
-    * **YCrCb Biometric Domain Guard:** Verifies biological skin chromaticity ($133 \\le Cr \\le 173, 77 \\le Cb \\le 127$) and Sobel edge variance before running neural inference to reject stylized posters, cartoons, and non-human objects.
+- **Compound Scaling:** Balances network depth ($d$), channel width ($w$), and resolution ($r$) simultaneously (~4.0M parameters) for rapid CPU inference.
+- **YCrCb Biometric Domain Guard:** Verifies biological skin chromaticity ($133 \\le Cr \\le 173, 77 \\le Cb \\le 127$) and Sobel edge variance before running neural inference to reject stylized posters, cartoons, and non-human objects.
 
     ### 2. Acoustic Stream — Log-Mel Spectrogram + 2D CNN (Voice)
-    * **Voice Activity Detection (RMS Gate):** Filters out silent or muted recordings before spectral normalization.
-    * **2-Second Windowing + STFT:** Splits `16 kHz` mono speech into 2-second clips, applies Short-Time Fourier Transform, maps frequencies to the perceptual Mel scale, and converts power to decibels (`dB`).
+- **Voice Activity Detection (RMS Gate):** Filters out silent or muted recordings before spectral normalization.
+- **2-Second Windowing + STFT:** Splits `16 kHz` mono speech into 2-second clips, applies Short-Time Fourier Transform, maps frequencies to the perceptual Mel scale, and converts power to decibels (`dB`).
 
     ### 3. Multimodal Late Decision Fusion & Cross-Modal Mismatch Check
-    * **Equation:** $P_{\\text{final}} = \\alpha P_{\\text{video}} + (1 - \\alpha) P_{\\text{audio}}$
-    * Automatically detects when one modality is real and the other is synthetic ($|P_{\\text{video}} - P_{\\text{audio}}| \\ge 0.45$).
+- **Equation:** $P_{\\text{final}} = \\alpha P_{\\text{video}} + (1 - \\alpha) P_{\\text{audio}}$
+- Automatically detects when one modality is real and the other is synthetic ($|P_{\\text{video}} - P_{\\text{audio}}| \\ge 0.45$).
 
     ### 4. Explainable AI — Grad-CAM & 2D FFT Spectrum
-    * **Grad-CAM Equation:** $\\alpha_k = \\frac{1}{Z}\\sum_i\\sum_j \\frac{\\partial y}{\\partial A_{ij}^k}, \\quad L_{\\text{Grad-CAM}} = \\text{ReLU}(\\sum_k \\alpha_k A^k)$
-    * **2D FFT Frequency Analysis:** Transforms cropped facial patches into the frequency domain via 2D Fast Fourier Transform to expose periodic upsampling artifacts left by generative networks.
+- **Grad-CAM Equation:** $\\alpha_k = \\frac{1}{Z}\\sum_i\\sum_j \\frac{\\partial y}{\\partial A_{ij}^k}, \\quad L_{\\text{Grad-CAM}} = \\text{ReLU}(\\sum_k \\alpha_k A^k)$
+- **2D FFT Frequency Analysis:** Transforms cropped facial patches into the frequency domain via 2D Fast Fourier Transform to expose periodic upsampling artifacts left by generative networks.
     """)
