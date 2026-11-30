@@ -307,8 +307,9 @@ def has_voice_activity(audio_path: str, min_rms: float = 0.005) -> bool:
 
 def is_photorealistic_face(rgb_crop: np.ndarray) -> bool:
     """
-    Verifies biological human skin chromaticity in YCrCb space and rejects
-    stylized duotone posters, cartoons, and vector illustrations.
+    Applies a conservative biometric-input gate. Skin color alone is not
+    enough: stylized art can use human-like colors, so also check for broad
+    flat regions and a strongly limited color palette.
     """
     # 1. Biological human skin-tone check in YCrCb color space (133<=Cr<=173, 77<=Cb<=127)
     ycrcb = cv2.cvtColor(rgb_crop, cv2.COLOR_RGB2YCrCb)
@@ -322,8 +323,19 @@ def is_photorealistic_face(rgb_crop: np.ndarray) -> bool:
     gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
     flat_pixel_ratio = float(np.mean(np.sqrt(gx**2 + gy**2) < 4.0))
 
-    # Real human portraits have >= 25% biological skin pixels and natural camera grain
-    if skin_ratio < 0.25 or flat_pixel_ratio > 0.45:
+    # A concentrated coarse palette combined with flat regions is common in
+    # posters and illustrations. Downsample first so JPEG noise does not make
+    # an illustration appear to have a photographic palette.
+    small = cv2.resize(rgb_crop, (64, 64), interpolation=cv2.INTER_AREA)
+    quantized = (small >> 4).reshape(-1, 3)
+    _, palette_counts = np.unique(quantized, axis=0, return_counts=True)
+    dominant_color_ratio = float(palette_counts.max() / palette_counts.sum())
+
+    if (
+        skin_ratio < 0.25
+        or flat_pixel_ratio > 0.45
+        or (flat_pixel_ratio > 0.20 and dominant_color_ratio > 0.40)
+    ):
         return False
     return True
 
@@ -469,9 +481,15 @@ def run_full_scan(file_name: str, raw_bytes: bytes, fusion_alpha: float, num_fra
     is_fake = final_prob >= threshold
     confidence_pct = final_prob * 100 if is_fake else (1.0 - final_prob) * 100
 
-    # 1. Plain-English Factual Explanation
+    # Keep the still-image explanation limited to what the classifier actually
+    # returns. A low AI score does not prove that an image is a real photo.
     facts = []
-    if confidence_pct >= 90:
+    if is_image:
+        facts.append(
+            f"<b>Image classifier score:</b> {v_prob*100:.1f}% AI risk for the analyzed face crop. "
+            "This score does not verify that the source is an unedited camera photograph."
+        )
+    elif confidence_pct >= 90:
         facts.append(
             f"<b>High Certainty ({confidence_pct:.1f}%):</b> Almost every scanned sample gave the exact same signal, leaving very little doubt."
         )
@@ -484,7 +502,7 @@ def run_full_scan(file_name: str, raw_bytes: bytes, fusion_alpha: float, num_fra
             f"<b>Borderline / Mixed Signals ({confidence_pct:.1f}%):</b> The score sits close to your {threshold*100:.0f}% alert cutoff—some parts look natural while others show slight anomalies."
         )
 
-    if v_prob is not None:
+    if v_prob is not None and not is_image:
         if is_video:
             fake_frames = sum(1 for p in frame_probs if p >= threshold)
             if v_prob >= threshold:
@@ -538,6 +556,8 @@ def run_full_scan(file_name: str, raw_bytes: bytes, fusion_alpha: float, num_fra
     if cross_modal_mismatch:
         suggestions.append("Inspect the **2-Second Audio Timeline** chart below to pinpoint the exact seconds where synthetic voice cloning occurs.")
         suggestions.append("Verify whether the lip movements match the spoken words, as this pattern strongly indicates an AI voice-dub over real footage.")
+    elif is_image:
+        suggestions.append("For biometric analysis, upload an original camera photo with a clear, unobstructed face. A low AI-risk score is not proof of authenticity.")
     elif confidence_pct < 75:
         suggestions.append("Because confidence is moderate, open **Side-by-Side A/B Comparator** and compare this file against a verified real clip of the same person.")
         suggestions.append("If this video was forwarded on WhatsApp or Instagram, try switching to the **WhatsApp / Social Media** preset in the settings bar above.")
@@ -724,6 +744,10 @@ with tab_check:
         # Save to history
         log_key = f"{uploaded_file.name}_{len(raw_bytes)}_{round(res['final_prob'], 3)}"
         if not st.session_state.scan_history or st.session_state.scan_history[-1]["_key"] != log_key:
+            if res["is_image"]:
+                verdict_label = "High AI score" if res["is_fake"] else "Low AI score"
+            else:
+                verdict_label = "AI-Generated" if res["is_fake"] else "Authentic"
             st.session_state.scan_history.append({
                 "_key": log_key,
                 "Time": datetime.now().strftime("%H:%M:%S"),
@@ -732,14 +756,26 @@ with tab_check:
                 "Face AI %": f"{res['v_prob']*100:.1f}%" if res["v_prob"] is not None else "—",
                 "Voice AI %": f"{res['a_prob']*100:.1f}%" if res["a_prob"] is not None else "—",
                 "AI Risk": f"{res['final_prob']*100:.1f}%",
-                "Verdict": "AI-Generated" if res["is_fake"] else "Authentic",
+                "Verdict": verdict_label,
                 "SHA-256": res["sha256"],
                 "Speed": f"{res['latency_ms']} ms",
             })
 
         with col_result:
             st.subheader("Truthsayer Verdict")
-            if res["is_fake"]:
+            if res["is_image"]:
+                score_label = "High AI-Risk" if res["is_fake"] else "Low AI-Risk"
+                st.markdown(f"""
+                <div class="verdict-card verdict-truth">
+                    <span class="verdict-tag tag-truth">IMAGE MODEL SCORE</span>
+                    <div class="verdict-heading">{score_label} Score</div>
+                    <div class="verdict-body">
+                        The image classifier returned <b>{res['final_prob']*100:.1f}% AI risk</b> for the analyzed face crop.
+                        This score does not confirm whether the image is a real, unedited photograph.
+                    </div>
+                </div>
+                """, unsafe_allow_html=True)
+            elif res["is_fake"]:
                 st.markdown(f"""
                 <div class="verdict-card verdict-deception">
                     <span class="verdict-tag tag-deception">⚠️ SYNTHETIC DECEPTION DETECTED</span>
@@ -762,9 +798,14 @@ with tab_check:
 
             # Plain-English Facts Card
             facts_html = "".join([f"<li>{item}</li>" for item in res["facts"]])
+            facts_title = (
+                "Image Classifier Output"
+                if res["is_image"]
+                else f"Why DeepGuard Feels {res['confidence_pct']:.1f}% Confident (Key Facts)"
+            )
             st.markdown(f"""
             <div class="facts-box">
-                <div class="facts-title">💡 Why DeepGuard Feels {res['confidence_pct']:.1f}% Confident (Key Facts)</div>
+                <div class="facts-title">💡 {facts_title}</div>
                 <ul class="facts-list">{facts_html}</ul>
             </div>
             """, unsafe_allow_html=True)
@@ -779,7 +820,7 @@ with tab_check:
             """, unsafe_allow_html=True)
 
             m1, m2, m3, m4 = st.columns(4)
-            m1.metric("Overall AI Risk", f"{res['final_prob']*100:.1f}%", "High Risk" if res["is_fake"] else "Authentic", delta_color="inverse")
+            m1.metric("Overall AI Risk", f"{res['final_prob']*100:.1f}%", "High Risk" if res["is_fake"] else ("Low score" if res["is_image"] else "Authentic"), delta_color="inverse")
             m2.metric("Face Score", f"{res['v_prob']*100:.1f}% AI" if res["v_prob"] is not None else "N/A")
             m3.metric("Voice Score", f"{res['a_prob']*100:.1f}% AI" if res["a_prob"] is not None else "N/A")
             m4.metric("Scan Speed", f"{res['latency_ms']} ms")
@@ -837,9 +878,11 @@ with tab_compare:
             bytes_a = file_a.read()
             res_a = run_full_scan(file_a.name, bytes_a, fusion_alpha, num_frames, threshold)
             if res_a["error"] in ["no_biometric_face", "no_biometric_video"]:
-                st.warning("⚠️ No real human found in Media A—please upload a human photo, video, or voice clip.")
+                st.warning("⚠️ Media A did not pass the biometric input check. Please upload a clear camera photo, human video, or voice clip.")
             elif res_a["error"] is None:
-                if res_a["is_fake"]:
+                if res_a["is_image"]:
+                    st.info(f"Image model score: {res_a['final_prob']*100:.1f}% AI risk. This score does not confirm photo authenticity.")
+                elif res_a["is_fake"]:
                     st.error(f"🚨 AI-Generated ({res_a['confidence_pct']:.1f}% Confidence | Risk: {res_a['final_prob']*100:.1f}%)")
                 else:
                     st.success(f"✅ Authentic Real ({res_a['confidence_pct']:.1f}% Confidence | Risk: {res_a['final_prob']*100:.1f}%)")
@@ -862,9 +905,11 @@ with tab_compare:
             bytes_b = file_b.read()
             res_b = run_full_scan(file_b.name, bytes_b, fusion_alpha, num_frames, threshold)
             if res_b["error"] in ["no_biometric_face", "no_biometric_video"]:
-                st.warning("⚠️ No real human found in Media B—please upload a human photo, video, or voice clip.")
+                st.warning("⚠️ Media B did not pass the biometric input check. Please upload a clear camera photo, human video, or voice clip.")
             elif res_b["error"] is None:
-                if res_b["is_fake"]:
+                if res_b["is_image"]:
+                    st.info(f"Image model score: {res_b['final_prob']*100:.1f}% AI risk. This score does not confirm photo authenticity.")
+                elif res_b["is_fake"]:
                     st.error(f"🚨 AI-Generated ({res_b['confidence_pct']:.1f}% Confidence | Risk: {res_b['final_prob']*100:.1f}%)")
                 else:
                     st.success(f"✅ Authentic Real ({res_b['confidence_pct']:.1f}% Confidence | Risk: {res_b['final_prob']*100:.1f}%)")
