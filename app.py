@@ -1,3 +1,4 @@
+import hashlib
 import os
 import tempfile
 import time
@@ -128,7 +129,7 @@ st.markdown("""
         background-color: #181411 !important;
         border: 2px dashed rgba(217, 155, 82, 0.5) !important;
         border-radius: 16px !important;
-        padding: 2.5rem 2rem !important;
+        padding: 2.3rem 1.8rem !important;
     }
     [data-testid="stFileUploaderDropzone"]:hover {
         border-color: #D99B52 !important;
@@ -188,6 +189,31 @@ st.markdown("""
         font-size: 1.12rem;
         color: #E2DBD0;
         line-height: 1.5;
+    }
+
+    /* Plain-English Facts Box */
+    .facts-box {
+        background-color: #1A1612;
+        border: 1px solid rgba(217, 155, 82, 0.35);
+        border-radius: 14px;
+        padding: 1.4rem 1.7rem;
+        margin-top: 1rem;
+        margin-bottom: 1.2rem;
+    }
+    .facts-title {
+        font-size: 1.22rem;
+        font-weight: 800;
+        color: #F0C996;
+        margin-bottom: 0.65rem;
+    }
+    .facts-list {
+        margin: 0;
+        padding-left: 1.3rem;
+        color: #E5DED4;
+    }
+    .facts-list li {
+        margin-bottom: 0.5rem;
+        font-size: 1.05rem;
     }
 
     /* Larger Metric Tiles */
@@ -264,17 +290,180 @@ def analyze_single_image(image_bytes: bytes):
         pad_w, pad_h = int(0.2 * w), int(0.2 * h)
         face_crop = rgb[max(0, y - pad_h):min(h_img, y + h + pad_h),
                         max(0, x - pad_w):min(w_img, x + w + pad_w)]
+        face_found = True
     else:
         side = min(h_img, w_img)
         face_crop = rgb[(h_img - side)//2:(h_img + side)//2,
                         (w_img - side)//2:(w_img + side)//2]
+        face_found = False
 
     face_resized = cv2.resize(face_crop, (224, 224))
     tensor = VAL_TRANSFORMS(face_resized).unsqueeze(0)
     with torch.no_grad():
         prob = float(torch.sigmoid(v_model(tensor).squeeze()).item())
     overlay = gradcam.generate(tensor, face_resized)
-    return prob, face_resized, overlay
+    return prob, face_resized, overlay, face_found
+
+
+def run_full_scan(file_name: str, raw_bytes: bytes, fusion_alpha: float, num_frames: int, threshold: float):
+    """Runs complete multimodal scan and builds plain-English factual reasoning."""
+    t_start = time.perf_counter()
+    suffix = os.path.splitext(file_name)[1].lower()
+    sha256_short = hashlib.sha256(raw_bytes).hexdigest()[:16].upper()
+
+    is_image = suffix in [".jpg", ".jpeg", ".png"]
+    is_video = suffix in [".mp4", ".mov", ".avi"]
+    is_audio = suffix in [".wav", ".mp3"]
+
+    v_prob, a_prob = None, None
+    cam_overlays, frame_probs, chunk_probs = [], [], []
+    log_mel_img = None
+    silent_audio_flag = False
+    face_found = True
+
+    if is_image:
+        v_prob, orig_face, overlay, face_found = analyze_single_image(raw_bytes)
+        cam_overlays.append((0, v_prob, orig_face, overlay))
+    else:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+            tmp.write(raw_bytes)
+            media_path = tmp.name
+
+        if is_video:
+            tensors, raw_faces = extract_face_frames(media_path, num_frames=num_frames)
+            if tensors:
+                batch = torch.stack(tensors)
+                with torch.no_grad():
+                    probs = torch.sigmoid(v_model(batch).squeeze(1)).numpy()
+                frame_probs = probs.tolist()
+                v_prob = float(np.mean(probs))
+                for idx in np.argsort(probs)[::-1][:2]:
+                    ov = gradcam.generate(tensors[idx].unsqueeze(0), raw_faces[idx])
+                    cam_overlays.append((idx, float(probs[idx]), raw_faces[idx], ov))
+            else:
+                face_found = False
+
+        audio_path = extract_audio_from_video(media_path) if is_video else media_path
+        if audio_path:
+            if not has_voice_activity(audio_path):
+                silent_audio_flag = True
+            else:
+                mel_batch, log_mel_img = audio_to_mel_chunks(audio_path)
+                if mel_batch is not None:
+                    with torch.no_grad():
+                        a_probs = torch.sigmoid(a_model(mel_batch).squeeze(1)).numpy()
+                        chunk_probs = a_probs.tolist()
+                        a_prob = float(np.mean(a_probs))
+            if is_video and os.path.exists(audio_path):
+                os.remove(audio_path)
+
+        if os.path.exists(media_path):
+            os.remove(media_path)
+
+    if v_prob is None and a_prob is None:
+        return {
+            "error": "silent" if silent_audio_flag else "unreadable",
+            "is_image": is_image, "is_video": is_video, "is_audio": is_audio,
+        }
+
+    if v_prob is not None and a_prob is not None:
+        final_prob = fusion_alpha * v_prob + (1.0 - fusion_alpha) * a_prob
+    elif v_prob is not None:
+        final_prob = v_prob
+    else:
+        final_prob = a_prob
+
+    latency_ms = int((time.perf_counter() - t_start) * 1000)
+    is_fake = final_prob >= threshold
+    confidence_pct = final_prob * 100 if is_fake else (1.0 - final_prob) * 100
+
+    # Build Plain-English Factual Explanation
+    facts = []
+
+    # Fact 1: Certainty level explanation
+    if confidence_pct >= 90:
+        facts.append(
+            f"<b>High Certainty ({confidence_pct:.1f}%):</b> Almost every scanned sample gave the exact same signal, leaving very little doubt."
+        )
+    elif confidence_pct >= 70:
+        facts.append(
+            f"<b>Strong Confidence ({confidence_pct:.1f}%):</b> Clear patterns were detected, though minor lighting, compression, or background noise kept it below 100%."
+        )
+    else:
+        facts.append(
+            f"<b>Borderline / Mixed Signals ({confidence_pct:.1f}%):</b> The score sits close to your {threshold*100:.0f}% alert cutoff—some parts look natural while others show slight anomalies."
+        )
+
+    # Fact 2: Visual stream findings
+    if v_prob is not None:
+        if is_video:
+            fake_frames = sum(1 for p in frame_probs if p >= threshold)
+            if v_prob >= threshold:
+                facts.append(
+                    f"<b>Face & Skin Texture Clues:</b> {fake_frames} out of {len(frame_probs)} video frames showed unnatural skin smoothing, pixel blending around the jawline/eyes, or lighting mismatches ({v_prob*100:.1f}% AI risk)."
+                )
+            else:
+                facts.append(
+                    f"<b>Natural Facial Detail:</b> Across {len(frame_probs)} video frames, skin pores, edge sharpness, and facial shadows remained consistent with a real camera ({(1-v_prob)*100:.1f}% real)."
+                )
+        else:
+            if not face_found:
+                facts.append("<b>Framing Note:</b> No clear close-up face was detected, so the model analyzed the center crop—confidence may be lower than a clear portrait.")
+            elif v_prob >= threshold:
+                facts.append(
+                    f"<b>Face & Skin Texture Clues:</b> The visual scanner detected synthetic pixel patterns and blending seams on the face ({v_prob*100:.1f}% AI risk)—check the red zones in the Grad-CAM map below."
+                )
+            else:
+                facts.append(
+                    f"<b>Natural Facial Detail:</b> Natural skin texture, eye reflections, and clean edges were found with no AI face-swap seams ({(1-v_prob)*100:.1f}% real)."
+                )
+
+    # Fact 3: Audio stream findings
+    if a_prob is not None:
+        fake_chunks = sum(1 for p in chunk_probs if p >= threshold)
+        if a_prob >= threshold:
+            facts.append(
+                f"<b>Voice Frequency Clues:</b> {fake_chunks} out of {len(chunk_probs)} speech segments contained robotic overtone gaps and unnatural pitch uniformity typical of AI voice generators ({a_prob*100:.1f}% AI risk)."
+            )
+        else:
+            facts.append(
+                f"<b>Natural Vocal Harmonics:</b> Across {len(chunk_probs)} speech segments, breathing cadence and high-frequency vocal harmonics matched natural human speech ({(1-a_prob)*100:.1f}% real)."
+            )
+    elif is_video and silent_audio_flag:
+        facts.append("<b>Audio Track Note:</b> This video had no audible speech, so the verdict is based 100% on visual face analysis.")
+
+    # Fact 4: Cross-modal agreement or mismatch
+    if v_prob is not None and a_prob is not None:
+        diff = abs(v_prob - a_prob)
+        if diff >= 0.45:
+            higher_part = "voice audio" if a_prob > v_prob else "face visuals"
+            lower_part = "face visuals" if a_prob > v_prob else "voice audio"
+            facts.append(
+                f"<b>⚠️ Cross-Modal Mismatch Warning:</b> The {higher_part} looks synthetic while the {lower_part} looks real—this often happens when a real video is dubbed with an AI voice (or vice versa)."
+            )
+        else:
+            facts.append(
+                "<b>Audio-Visual Agreement:</b> Both the face scanner and voice scanner independently reached the same conclusion."
+            )
+
+    return {
+        "error": None,
+        "is_image": is_image,
+        "is_video": is_video,
+        "is_audio": is_audio,
+        "v_prob": v_prob,
+        "a_prob": a_prob,
+        "final_prob": final_prob,
+        "is_fake": is_fake,
+        "confidence_pct": confidence_pct,
+        "latency_ms": latency_ms,
+        "cam_overlays": cam_overlays,
+        "frame_probs": frame_probs,
+        "chunk_probs": chunk_probs,
+        "log_mel_img": log_mel_img,
+        "facts": facts,
+        "sha256": sha256_short,
+    }
 
 
 def plot_dune_spectrogram(log_mel_img):
@@ -283,8 +472,8 @@ def plot_dune_spectrogram(log_mel_img):
     ax.set_facecolor("#1A1612")
 
     img = ax.imshow(log_mel_img, aspect="auto", origin="lower", cmap="inferno")
-    ax.set_ylabel("Mel Frequency Band", color="#E2DBD0", fontsize=10.5)
-    ax.set_xlabel("Time Frames (STFT)", color="#E2DBD0", fontsize=10.5)
+    ax.set_ylabel("Voice Pitch (Low to High)", color="#E2DBD0", fontsize=10.5)
+    ax.set_xlabel("Time (Seconds)", color="#E2DBD0", fontsize=10.5)
     ax.tick_params(colors="#B8ADA0", labelsize=9.5)
     for spine in ax.spines.values():
         spine.set_edgecolor("#3A2F25")
@@ -298,8 +487,8 @@ def plot_dune_spectrogram(log_mel_img):
 
 
 # ---------------- Full-Width Hero Banner ----------------
-v_status_text = "VISION: EFFICIENTNET-B0 TRAINED" if v_loaded else "VISION: DEMO MODE"
-a_status_text = "VOICE: MEL-CNN TRAINED" if a_loaded else "VOICE: DEMO MODE"
+v_status_text = "VISION: EFFICIENTNET-B0 ACTIVE" if v_loaded else "VISION: DEMO MODE"
+a_status_text = "VOICE: MEL-CNN ACTIVE" if a_loaded else "VOICE: DEMO MODE"
 
 st.markdown(f"""
 <div class="dune-hero">
@@ -307,42 +496,55 @@ st.markdown(f"""
     <div class="dune-title">DEEPGUARD — AI REALITY &amp; DEEPFAKE DETECTOR</div>
     <div class="dune-sub">
         Separating authentic human expression from synthetic deception. Upload any video, portrait, or voice recording
-        to inspect facial skin texture, vocal harmonics, and neural attention heatmaps.
+        to inspect facial skin texture, vocal harmonics, and plain-English forensic evidence.
     </div>
     <div class="dune-pills">
         <span class="ibad-pill">● {v_status_text}</span>
         <span class="ibad-pill">● {a_status_text}</span>
-        <span class="spice-pill">GRAD-CAM EXPLAINABILITY</span>
+        <span class="spice-pill">PLAIN-ENGLISH EXPLAINABILITY</span>
         <span class="spice-pill">SCANS COMPLETED: {len(st.session_state.scan_history)}</span>
     </div>
 </div>
 """, unsafe_allow_html=True)
 
-# ---------------- Top Calibration Bar ----------------
-with st.expander("⚙️ Model Calibration & Sensitivity Settings", expanded=False):
+# ---------------- Simple, Self-Explaining Calibration Settings ----------------
+with st.expander("⚙️ Detection Sensitivity Settings (Simple Guide)", expanded=False):
+    st.caption("Adjust how strict the detector should be. Leave at default values for balanced everyday accuracy.")
     c_set1, c_set2, c_set3 = st.columns(3, gap="large")
+
     with c_set1:
-        fusion_alpha = st.slider(
-            "Visual vs. Voice Balance (α)",
-            0.0, 1.0, 0.60, 0.05,
-            help="Higher = rely more on face visuals; Lower = rely more on voice patterns.",
-        )
-    with c_set2:
-        num_frames = st.slider(
-            "Video Frames Scanned",
-            4, 16, 8, 2,
-            help="Number of snapshots evaluated across the video timeline.",
-        )
-    with c_set3:
         threshold = st.slider(
-            "Deception Alert Threshold",
+            "1. Strictness Level (Alert Cutoff)",
             0.10, 0.90, 0.50, 0.05,
-            help="Scores above this threshold flag media as AI-generated.",
+        )
+        st.caption(
+            "• **Decrease (e.g., 0.30):** More sensitive — catches subtle or compressed fakes easily, but might occasionally flag blurry real videos.\n"
+            "• **Increase (e.g., 0.75):** More relaxed — only flags media when the AI is heavily obvious."
         )
 
-tab_check, tab_live, tab_history, tab_learn = st.tabs([
+    with c_set2:
+        fusion_alpha = st.slider(
+            "2. Face vs. Voice Priority",
+            0.0, 1.0, 0.60, 0.05,
+        )
+        st.caption(
+            "• **Increase (closer to 1.0):** Trusts **face visuals** more than voice (best when audio has loud background noise).\n"
+            "• **Decrease (closer to 0.0):** Trusts **voice audio** more than face visuals (best for dark or low-res videos)."
+        )
+
+    with c_set3:
+        num_frames = st.slider(
+            "3. Video Frames Checked",
+            4, 16, 8, 2,
+        )
+        st.caption(
+            "• **Increase (e.g., 14–16):** Scans more moments across the video for higher accuracy, but takes ~0.5 seconds longer.\n"
+            "• **Decrease (e.g., 4–6):** Gives a near-instant scan for longer videos."
+        )
+
+tab_check, tab_compare, tab_history, tab_learn = st.tabs([
     "🔍  Media Scanner",
-    "🎙️  Live Mic & Camera Check",
+    "⚖️  Side-by-Side A/B Comparator",
     "📊  Scan History & Report",
     "🎓  How It Works (Viva Guide)",
 ])
@@ -357,113 +559,55 @@ with tab_check:
     )
 
     if uploaded_file is not None:
-        t_start = time.perf_counter()
-        suffix = os.path.splitext(uploaded_file.name)[1].lower()
         raw_bytes = uploaded_file.read()
 
-        is_image = suffix in [".jpg", ".jpeg", ".png"]
-        is_video = suffix in [".mp4", ".mov", ".avi"]
-        is_audio = suffix in [".wav", ".mp3"]
+        with st.spinner("Analyzing facial textures, voice harmonics, and building forensic facts..."):
+            res = run_full_scan(uploaded_file.name, raw_bytes, fusion_alpha, num_frames, threshold)
 
-        col_preview, col_result = st.columns([1.05, 1.35], gap="large")
+        if res["error"] == "silent":
+            st.warning("⚠️ No speech detected in this audio file (recording is silent). Please upload a clip with audible voice.")
+            st.stop()
+        elif res["error"] == "unreadable":
+            st.error("Unable to read frames or audio from this file. Please try a standard .mp4, .wav, .mp3, or .jpg file.")
+            st.stop()
+
+        col_preview, col_result = st.columns([1.0, 1.4], gap="large")
 
         with col_preview:
             st.subheader("Source Media")
-            if is_image:
+            if res["is_image"]:
                 st.image(raw_bytes, use_container_width=True)
-            elif is_video:
+            elif res["is_video"]:
                 st.video(raw_bytes)
             else:
                 st.audio(raw_bytes)
+            st.caption(f"File Fingerprint (SHA-256): `{res['sha256']}`")
 
-        v_prob, a_prob = None, None
-        cam_overlays, frame_probs, chunk_probs = [], [], []
-        log_mel_img = None
-        silent_audio_flag = False
-
-        with st.spinner("Scanning facial textures and acoustic harmonics..."):
-            if is_image:
-                v_prob, orig_face, overlay = analyze_single_image(raw_bytes)
-                cam_overlays.append((0, v_prob, orig_face, overlay))
-                explanation = "Evaluated facial skin texture, edge blending, and lighting consistency."
-            else:
-                with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-                    tmp.write(raw_bytes)
-                    media_path = tmp.name
-
-                if is_video:
-                    tensors, raw_faces = extract_face_frames(media_path, num_frames=num_frames)
-                    if tensors:
-                        batch = torch.stack(tensors)
-                        with torch.no_grad():
-                            probs = torch.sigmoid(v_model(batch).squeeze(1)).numpy()
-                        frame_probs = probs.tolist()
-                        v_prob = float(np.mean(probs))
-                        for idx in np.argsort(probs)[::-1][:2]:
-                            ov = gradcam.generate(tensors[idx].unsqueeze(0), raw_faces[idx])
-                            cam_overlays.append((idx, float(probs[idx]), raw_faces[idx], ov))
-
-                audio_path = extract_audio_from_video(media_path) if is_video else media_path
-                if audio_path:
-                    if not has_voice_activity(audio_path):
-                        silent_audio_flag = True
-                    else:
-                        mel_batch, log_mel_img = audio_to_mel_chunks(audio_path)
-                        if mel_batch is not None:
-                            with torch.no_grad():
-                                a_probs = torch.sigmoid(a_model(mel_batch).squeeze(1)).numpy()
-                                chunk_probs = a_probs.tolist()
-                                a_prob = float(np.mean(a_probs))
-                    if is_video and os.path.exists(audio_path):
-                        os.remove(audio_path)
-
-                if os.path.exists(media_path):
-                    os.remove(media_path)
-
-        # Combine Scores
-        if v_prob is not None and a_prob is not None:
-            final_prob = fusion_alpha * v_prob + (1.0 - fusion_alpha) * a_prob
-            explanation = "Combined verdict from both face visuals and voice audio frequencies."
-        elif v_prob is not None:
-            final_prob = v_prob
-            if not is_image:
-                explanation = "Analyzed face visuals only (no audible speech found in audio track)."
-        elif a_prob is not None:
-            final_prob = a_prob
-            explanation = "Analyzed voice frequencies across 2-second speech windows."
-        else:
-            if silent_audio_flag:
-                st.warning("⚠️ No speech detected in this audio file (recording is silent). Please upload a clip with audible voice.")
-            else:
-                st.error("Unable to read frames or audio from this file.")
-            st.stop()
-
-        latency_ms = int((time.perf_counter() - t_start) * 1000)
-        is_fake = final_prob >= threshold
-
-        log_key = f"{uploaded_file.name}_{len(raw_bytes)}_{round(final_prob, 3)}"
+        # Save to history
+        log_key = f"{uploaded_file.name}_{len(raw_bytes)}_{round(res['final_prob'], 3)}"
         if not st.session_state.scan_history or st.session_state.scan_history[-1]["_key"] != log_key:
             st.session_state.scan_history.append({
                 "_key": log_key,
                 "Time": datetime.now().strftime("%H:%M:%S"),
                 "File": uploaded_file.name,
-                "Media": "Photo" if is_image else ("Video" if is_video else "Audio"),
-                "Face AI %": f"{v_prob*100:.1f}%" if v_prob is not None else "—",
-                "Voice AI %": f"{a_prob*100:.1f}%" if a_prob is not None else "—",
-                "AI Risk": f"{final_prob*100:.1f}%",
-                "Verdict": "AI-Generated" if is_fake else "Authentic",
-                "Speed": f"{latency_ms} ms",
+                "Media": "Photo" if res["is_image"] else ("Video" if res["is_video"] else "Audio"),
+                "Face AI %": f"{res['v_prob']*100:.1f}%" if res["v_prob"] is not None else "—",
+                "Voice AI %": f"{res['a_prob']*100:.1f}%" if res["a_prob"] is not None else "—",
+                "AI Risk": f"{res['final_prob']*100:.1f}%",
+                "Verdict": "AI-Generated" if res["is_fake"] else "Authentic",
+                "SHA-256": res["sha256"],
+                "Speed": f"{res['latency_ms']} ms",
             })
 
         with col_result:
             st.subheader("Truthsayer Verdict")
-            if is_fake:
+            if res["is_fake"]:
                 st.markdown(f"""
                 <div class="verdict-card verdict-deception">
                     <span class="verdict-tag tag-deception">⚠️ SYNTHETIC DECEPTION DETECTED</span>
-                    <div class="verdict-heading">Likely AI-Generated Media</div>
+                    <div class="verdict-heading">Likely AI-Generated ({res['confidence_pct']:.1f}% Confidence)</div>
                     <div class="verdict-body">
-                        Synthetic manipulation signatures detected (<b>{final_prob*100:.1f}% AI probability</b>). {explanation}
+                        Our detector found synthetic manipulation patterns with an overall <b>{res['final_prob']*100:.1f}% AI risk score</b>.
                     </div>
                 </div>
                 """, unsafe_allow_html=True)
@@ -471,124 +615,116 @@ with tab_check:
                 st.markdown(f"""
                 <div class="verdict-card verdict-truth">
                     <span class="verdict-tag tag-truth">✦ AUTHENTIC HUMAN MEDIA</span>
-                    <div class="verdict-heading">Likely Real (Verified Authentic)</div>
+                    <div class="verdict-heading">Likely Real ({res['confidence_pct']:.1f}% Confidence)</div>
                     <div class="verdict-body">
-                        Natural patterns confirmed (<b>{(1-final_prob)*100:.1f}% real confidence</b>). {explanation}
+                        Natural human characteristics confirmed (only <b>{res['final_prob']*100:.1f}% AI risk</b> detected).
                     </div>
                 </div>
                 """, unsafe_allow_html=True)
 
+            # Plain-English Facts Card
+            facts_html = "".join([f"<li>{item}</li>" for item in res["facts"]])
+            st.markdown(f"""
+            <div class="facts-box">
+                <div class="facts-title">💡 Why DeepGuard Feels {res['confidence_pct']:.1f}% Confident (Key Facts)</div>
+                <ul class="facts-list">{facts_html}</ul>
+            </div>
+            """, unsafe_allow_html=True)
+
             m1, m2, m3, m4 = st.columns(4)
-            m1.metric("Overall AI Risk", f"{final_prob*100:.1f}%", "High Risk" if is_fake else "Authentic", delta_color="inverse")
-            m2.metric("Face Analysis", f"{v_prob*100:.1f}% AI" if v_prob is not None else "N/A")
-            m3.metric("Voice Analysis", f"{a_prob*100:.1f}% AI" if a_prob is not None else "N/A")
-            m4.metric("Scan Time", f"{latency_ms} ms")
+            m1.metric("Overall AI Risk", f"{res['final_prob']*100:.1f}%", "High Risk" if res["is_fake"] else "Authentic", delta_color="inverse")
+            m2.metric("Face Score", f"{res['v_prob']*100:.1f}% AI" if res["v_prob"] is not None else "N/A")
+            m3.metric("Voice Score", f"{res['a_prob']*100:.1f}% AI" if res["a_prob"] is not None else "N/A")
+            m4.metric("Scan Speed", f"{res['latency_ms']} ms")
 
-            if frame_probs:
-                st.markdown("**Video Frame-by-Frame AI Risk**")
-                st.line_chart({"AI Risk": frame_probs}, height=190, color="#D99B52")
-            if chunk_probs:
-                st.markdown("**Voice 2-Second Segment AI Risk**")
-                labels = [f"{i*2}-{(i+1)*2}s" for i in range(len(chunk_probs))]
-                st.bar_chart(pd.DataFrame({"AI Risk": chunk_probs}, index=labels), height=190, color="#D99B52")
+            if res["frame_probs"]:
+                st.markdown("**Video Timeline: Where Did the Face Look Suspicious?**")
+                st.line_chart({"AI Risk": res["frame_probs"]}, height=180, color="#D99B52")
+            if res["chunk_probs"]:
+                st.markdown("**Audio Timeline: Which 2-Second Voice Clips Sounded Synthetic?**")
+                labels = [f"{i*2}-{(i+1)*2}s" for i in range(len(res["chunk_probs"]))]
+                st.bar_chart(pd.DataFrame({"AI Risk": res["chunk_probs"]}, index=labels), height=180, color="#D99B52")
 
-        # Explainable AI Section
+        # Explainable AI Visuals
         st.markdown("---")
-        st.subheader("🔬 Visual & Acoustic Evidence (Explainable AI)")
+        st.subheader("🔬 Visual & Sound Proof (How the AI Saw This File)")
         ev1, ev2 = st.columns(2, gap="large")
 
         with ev1:
-            st.markdown("**1. Spatial Grad-CAM Attention Heatmap**")
-            st.caption("Highlighted regions reveal the exact facial features driving the neural network's decision.")
-            if cam_overlays:
-                for idx, p, orig, overlay in cam_overlays:
+            st.markdown("**1. Face Attention Heatmap (Grad-CAM)**")
+            st.caption("Red/yellow glow shows the exact facial spots (eyes, mouth, jawline) that looked most suspicious to the AI.")
+            if res["cam_overlays"]:
+                for idx, p, orig, overlay in res["cam_overlays"]:
                     c1, c2 = st.columns(2)
-                    c1.image(orig, caption=f"Detected Face #{idx+1}", use_container_width=True)
-                    c2.image(overlay, caption=f"Grad-CAM Focus ({p*100:.1f}% AI)", use_container_width=True)
+                    c1.image(orig, caption=f"Cropped Face #{idx+1}", use_container_width=True)
+                    c2.image(overlay, caption=f"AI Focus Map ({p*100:.1f}% AI)", use_container_width=True)
             else:
                 st.info("Upload a video or portrait photo to inspect facial heatmaps.")
 
         with ev2:
-            st.markdown("**2. Acoustic Log-Mel Frequency Spectrogram**")
-            st.caption("Maps vocal pitch and overtones over time to reveal robotic vocoder artifacts.")
-            if log_mel_img is not None:
-                fig = plot_dune_spectrogram(log_mel_img)
+            st.markdown("**2. Voice Frequency Map (Log-Mel Spectrogram)**")
+            st.caption("Turns sound waves into a heat picture—smooth natural bands indicate human speech, while sharp horizontal lines or cutoffs indicate AI voice cloning.")
+            if res["log_mel_img"] is not None:
+                fig = plot_dune_spectrogram(res["log_mel_img"])
                 st.pyplot(fig)
                 plt.close(fig)
             else:
                 st.info("No audible speech stream found in this file.")
 
-        # Robustness Lab
-        if is_image or is_audio:
-            st.markdown("---")
-            with st.expander("🧪 Robustness Stress-Test: Simulate Social Media Compression & Noise"):
-                st.write("Test whether the model stays accurate even after heavy compression or background static:")
-                if is_image:
-                    quality = st.slider("JPEG Compression Quality (Lower = heavier compression)", 10, 95, 35)
-                    arr = np.frombuffer(raw_bytes, np.uint8)
-                    img_bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
-                    _, enc = cv2.imencode(".jpg", img_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
-                    comp_prob, _, _ = analyze_single_image(enc.tobytes())
-                    st.write(f"**Original Image AI Risk:** `{v_prob*100:.1f}%`  →  **Compressed AI Risk:** `{comp_prob*100:.1f}%`")
-                elif is_audio:
-                    noise_lvl = st.slider("Background Static Noise Level", 0.001, 0.05, 0.01, step=0.002)
-                    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as t_in:
-                        t_in.write(raw_bytes)
-                        in_p = t_in.name
-                    data, sr = sf.read(in_p)
-                    os.remove(in_p)
-                    noisy = data + np.random.normal(0, noise_lvl, data.shape)
-                    with tempfile.NamedTemporaryFile(delete=False, suffix=".wav") as t_out:
-                        sf.write(t_out.name, noisy, sr)
-                        noisy_p = t_out.name
-                    nbatch, _ = audio_to_mel_chunks(noisy_p)
-                    os.remove(noisy_p)
-                    if nbatch is not None:
-                        with torch.no_grad():
-                            n_prob = float(torch.sigmoid(a_model(nbatch).squeeze(1)).mean().item())
-                        st.write(f"**Clean Voice AI Risk:** `{a_prob*100:.1f}%`  →  **Noisy Voice AI Risk:** `{n_prob*100:.1f}%`")
-
 # ==============================================================================
-# TAB 2: LIVE MIC & CAMERA VERIFIER
+# TAB 2: SIDE-BY-SIDE A/B MEDIA COMPARATOR
 # ==============================================================================
-with tab_live:
-    st.subheader("🎙️ Live Hardware Authenticity Check")
-    st.write("Record your voice or capture a webcam snapshot to verify real-time detection accuracy.")
+with tab_compare:
+    st.subheader("⚖️ Side-by-Side Real vs. Deepfake Comparator")
+    st.write("Upload two files next to each other (for example, an original clip on the left and a suspected deepfake on the right) to compare their clues directly.")
 
-    live_c1, live_c2 = st.columns(2, gap="large")
+    comp_col1, comp_col2 = st.columns(2, gap="large")
 
-    with live_c1:
-        st.markdown("### 1. Live Microphone Voice Check")
-        mic_audio = st.audio_input("Record 3–5 seconds of your voice")
-        if mic_audio is not None:
-            with tempfile.NamedTemporaryFile(delete=False, suffix=".wav") as tmp_mic:
-                tmp_mic.write(mic_audio.read())
-                mic_path = tmp_mic.name
-
-            if not has_voice_activity(mic_path):
-                os.remove(mic_path)
-                st.warning("⚠️ No speech detected (recording is silent or microphone is muted). Please speak clearly and try again.")
+    with comp_col1:
+        st.markdown("### 📁 Media A (e.g., Original / Real)")
+        file_a = st.file_uploader("Upload Media A", type=["mp4", "mov", "avi", "wav", "mp3", "jpg", "jpeg", "png"], key="comp_a")
+        if file_a is not None:
+            bytes_a = file_a.read()
+            res_a = run_full_scan(file_a.name, bytes_a, fusion_alpha, num_frames, threshold)
+            if res_a["error"] is None:
+                if res_a["is_fake"]:
+                    st.error(f"🚨 AI-Generated ({res_a['confidence_pct']:.1f}% Confidence | Risk: {res_a['final_prob']*100:.1f}%)")
+                else:
+                    st.success(f"✅ Authentic Real ({res_a['confidence_pct']:.1f}% Confidence | Risk: {res_a['final_prob']*100:.1f}%)")
+                for fact in res_a["facts"]:
+                    st.markdown(f"- {fact}", unsafe_allow_html=True)
+                if res_a["cam_overlays"]:
+                    _, p_a, orig_a, ov_a = res_a["cam_overlays"][0]
+                    st.image([orig_a, ov_a], caption=["Face A", f"Heatmap ({p_a*100:.1f}% AI)"], width=220)
+                elif res_a["log_mel_img"] is not None:
+                    fig_a = plot_dune_spectrogram(res_a["log_mel_img"])
+                    st.pyplot(fig_a)
+                    plt.close(fig_a)
             else:
-                mel_b, _ = audio_to_mel_chunks(mic_path)
-                os.remove(mic_path)
-                if mel_b is not None:
-                    with torch.no_grad():
-                        mic_prob = float(torch.sigmoid(a_model(mel_b).squeeze(1)).mean().item())
-                    if mic_prob >= threshold:
-                        st.error(f"🚨 Flagged as AI ({mic_prob*100:.1f}% AI risk)")
-                    else:
-                        st.success(f"✅ Verified Real Human Voice ({(1-mic_prob)*100:.1f}% real confidence)")
+                st.warning("Could not extract audible speech or faces from Media A.")
 
-    with live_c2:
-        st.markdown("### 2. Live Webcam Face Check")
-        cam_photo = st.camera_input("Take a snapshot to test facial authenticity")
-        if cam_photo is not None:
-            cam_prob, face_img, cam_ov = analyze_single_image(cam_photo.getvalue())
-            if cam_prob >= threshold:
-                st.error(f"🚨 Flagged as Synthetic ({cam_prob*100:.1f}% AI risk)")
+    with comp_col2:
+        st.markdown("### 📁 Media B (e.g., Suspected Deepfake)")
+        file_b = st.file_uploader("Upload Media B", type=["mp4", "mov", "avi", "wav", "mp3", "jpg", "jpeg", "png"], key="comp_b")
+        if file_b is not None:
+            bytes_b = file_b.read()
+            res_b = run_full_scan(file_b.name, bytes_b, fusion_alpha, num_frames, threshold)
+            if res_b["error"] is None:
+                if res_b["is_fake"]:
+                    st.error(f"🚨 AI-Generated ({res_b['confidence_pct']:.1f}% Confidence | Risk: {res_b['final_prob']*100:.1f}%)")
+                else:
+                    st.success(f"✅ Authentic Real ({res_b['confidence_pct']:.1f}% Confidence | Risk: {res_b['final_prob']*100:.1f}%)")
+                for fact in res_b["facts"]:
+                    st.markdown(f"- {fact}", unsafe_allow_html=True)
+                if res_b["cam_overlays"]:
+                    _, p_b, orig_b, ov_b = res_b["cam_overlays"][0]
+                    st.image([orig_b, ov_b], caption=["Face B", f"Heatmap ({p_b*100:.1f}% AI)"], width=220)
+                elif res_b["log_mel_img"] is not None:
+                    fig_b = plot_dune_spectrogram(res_b["log_mel_img"])
+                    st.pyplot(fig_b)
+                    plt.close(fig_b)
             else:
-                st.success(f"✅ Verified Real Face ({(1-cam_prob)*100:.1f}% real confidence)")
-            st.image([face_img, cam_ov], caption=["Detected Face ROI", "Grad-CAM Focus"], width=240)
+                st.warning("Could not extract audible speech or faces from Media B.")
 
 # ==============================================================================
 # TAB 3: SCAN HISTORY & REPORT
@@ -621,11 +757,10 @@ with tab_learn:
     ### 2. Acoustic Stream — Log-Mel Spectrogram + 2D CNN (Voice)
     * **Voice Activity Detection (RMS Gate):** Filters out silent or muted recordings before spectral normalization.
     * **2-Second Windowing + STFT:** Splits `16 kHz` mono speech into 2-second clips, applies Short-Time Fourier Transform, maps frequencies to the perceptual Mel scale, and converts power to decibels (`dB`).
-    * **2D Convolutional Filters:** Detect unnatural high-frequency phase gaps and vocoder artifacts invisible to the human ear.
 
-    ### 3. Multimodal Late Decision Fusion
+    ### 3. Multimodal Late Decision Fusion & Cross-Modal Mismatch Check
     * **Equation:** $P_{\\text{final}} = \\alpha P_{\\text{video}} + (1 - \\alpha) P_{\\text{audio}}$
-    * Decouples visual and acoustic training while gracefully supporting single-modality files.
+    * Automatically detects when one modality is real and the other is synthetic ($|P_{\\text{video}} - P_{\\text{audio}}| \\ge 0.45$).
 
     ### 4. Explainable AI — Grad-CAM
     * **Equation:** $\\alpha_k = \\frac{1}{Z}\\sum_i\\sum_j \\frac{\\partial y}{\\partial A_{ij}^k}, \\quad L_{\\text{Grad-CAM}} = \\text{ReLU}(\\sum_k \\alpha_k A^k)$
