@@ -278,18 +278,17 @@ def has_voice_activity(audio_path: str, min_rms: float = 0.005) -> bool:
 
 
 def is_photorealistic_face(rgb_crop: np.ndarray) -> bool:
-    """Distinguishes real camera skin photos from flat-color posters/cartoons."""
+    """Distinguishes real camera skin photos from flat-color or duotone posters/cartoons."""
     hsv = cv2.cvtColor(rgb_crop, cv2.COLOR_RGB2HSV)
     hist_h = cv2.calcHist([hsv], [0], None, [36], [0, 180])
-    dominant_ratio = float(hist_h.max() / (hist_h.sum() + 1e-8))
+    top2_hue_ratio = float(np.sort(hist_h.flatten())[-2:].sum() / (hist_h.sum() + 1e-8))
 
     gray = cv2.cvtColor(rgb_crop, cv2.COLOR_RGB2GRAY)
     gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
     gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
-    grad_mag = np.sqrt(gx**2 + gy**2)
-    flat_pixel_ratio = float(np.mean(grad_mag < 4.0))
+    flat_pixel_ratio = float(np.mean(np.sqrt(gx**2 + gy**2) < 4.0))
 
-    if flat_pixel_ratio > 0.55 or dominant_ratio > 0.65:
+    if flat_pixel_ratio > 0.42 or top2_hue_ratio > 0.80:
         return False
     return True
 
@@ -785,7 +784,7 @@ with tab_learn:
     st.markdown("""
     ### 1. Spatial Stream — EfficientNet-B0 (Video & Photos)
     * **Compound Scaling:** Balances network depth ($d$), channel width ($w$), and resolution ($r$) simultaneously (~4.0M parameters) for rapid CPU inference.
-    * **Face ROI Cropping & Photorealism Gate:** Extracts faces with a 20% border margin and filters out flat-color posters/illustrations using HSV hue concentration and Sobel gradient variance.
+    * **Face ROI Cropping & Photorealism Gate:** Extracts faces with a 20% border margin and filters out flat-color or duotone posters/illustrations using HSV hue concentration and Sobel gradient variance.
 
     ### 2. Acoustic Stream — Log-Mel Spectrogram + 2D CNN (Voice)
     * **Voice Activity Detection (RMS Gate):** Filters out silent or muted recordings before spectral normalization.
