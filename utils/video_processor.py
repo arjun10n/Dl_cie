@@ -58,11 +58,12 @@ def extract_face_frames(video_path: str, num_frames: int = 8):
 
     if total_frames <= 0:
         cap.release()
-        return [], []
+        return [], [], []
 
     indices = np.linspace(0, total_frames - 1, num_frames, dtype=int)
     tensors = []
     raw_faces = []
+    sampled_frames = []
 
     for idx in indices:
         cap.set(cv2.CAP_PROP_POS_FRAMES, int(idx))
@@ -71,6 +72,7 @@ def extract_face_frames(video_path: str, num_frames: int = 8):
             continue
 
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        sampled_frames.append(cv2.resize(rgb, (128, 128), interpolation=cv2.INTER_AREA))
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         h_img, w_img, _ = rgb.shape
 
@@ -97,4 +99,4 @@ def extract_face_frames(video_path: str, num_frames: int = 8):
         tensors.append(VAL_TRANSFORMS(face_resized))
 
     cap.release()
-    return tensors, raw_faces
+    return tensors, raw_faces, sampled_frames

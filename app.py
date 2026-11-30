@@ -340,6 +340,26 @@ def is_photorealistic_face(rgb_crop: np.ndarray) -> bool:
     return True
 
 
+def looks_like_illustrated_media(rgb_frame: np.ndarray) -> bool:
+    """Flag strongly posterized frames before the face deepfake classifier runs."""
+    small = cv2.resize(rgb_frame, (128, 128), interpolation=cv2.INTER_AREA)
+    quantized = (small >> 4).reshape(-1, 3)
+    _, palette_counts = np.unique(quantized, axis=0, return_counts=True)
+    palette_size = len(palette_counts)
+    dominant_color_ratio = float(palette_counts.max() / palette_counts.sum())
+
+    gray = cv2.cvtColor(small, cv2.COLOR_RGB2GRAY)
+    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+    flat_pixel_ratio = float(np.mean(np.sqrt(gx**2 + gy**2) < 4.0))
+
+    return (
+        palette_size <= 350
+        and dominant_color_ratio >= 0.28
+        and flat_pixel_ratio >= 0.35
+    )
+
+
 @st.dialog("Please upload a real photo")
 def show_biometric_upload_dialog(image_bytes: bytes):
     """Explain why stylized or non-photographic images cannot be scanned."""
@@ -413,6 +433,25 @@ def run_full_scan(file_name: str, raw_bytes: bytes, fusion_alpha: float, num_fra
     silent_audio_flag = False
 
     if is_image:
+        decoded = cv2.imdecode(np.frombuffer(raw_bytes, np.uint8), cv2.IMREAD_COLOR)
+        if decoded is None:
+            return {
+                "error": "unreadable",
+                "is_image": True,
+                "is_video": False,
+                "is_audio": False,
+                "sha256": sha256_short,
+            }
+        full_image = cv2.cvtColor(decoded, cv2.COLOR_BGR2RGB)
+        if looks_like_illustrated_media(full_image):
+            return {
+                "error": "non_photographic",
+                "is_image": True,
+                "is_video": False,
+                "is_audio": False,
+                "sha256": sha256_short,
+            }
+
         v_prob, orig_face, overlay, face_found = analyze_single_image(raw_bytes)
         if not face_found:
             return {
@@ -429,7 +468,17 @@ def run_full_scan(file_name: str, raw_bytes: bytes, fusion_alpha: float, num_fra
             media_path = tmp.name
 
         if is_video:
-            tensors, raw_faces = extract_face_frames(media_path, num_frames=num_frames)
+            tensors, raw_faces, sampled_frames = extract_face_frames(media_path, num_frames=num_frames)
+            stylized_count = sum(looks_like_illustrated_media(frame) for frame in sampled_frames)
+            if sampled_frames and stylized_count >= max(1, int(np.ceil(len(sampled_frames) * 0.6))):
+                os.remove(media_path)
+                return {
+                    "error": "non_photographic",
+                    "is_image": False,
+                    "is_video": True,
+                    "is_audio": False,
+                    "sha256": sha256_short,
+                }
             valid_pairs = [(t, f) for t, f in zip(tensors, raw_faces) if is_photorealistic_face(f)]
             if valid_pairs:
                 v_tensors = [p[0] for p in valid_pairs]
@@ -701,6 +750,24 @@ with tab_check:
         with st.spinner("Checking biometric skin tones, facial textures, and voice harmonics..."):
             res = run_full_scan(uploaded_file.name, raw_bytes, fusion_alpha, num_frames, threshold)
 
+        if res["error"] == "non_photographic":
+            media_col, result_col = st.columns([1.0, 1.4], gap="large")
+            with media_col:
+                st.subheader("Source Media")
+                if res["is_image"]:
+                    st.image(raw_bytes, use_container_width=True)
+                else:
+                    st.video(raw_bytes)
+            with result_col:
+                st.error("🎨 ILLUSTRATED / SYNTHETIC MEDIA DETECTED")
+                st.markdown(
+                    "This media has a strongly posterized, limited-color style and "
+                    "is being flagged as **non-photographic / manipulated media**. "
+                    "It does not provide a reliable camera-captured face for "
+                    "biometric deepfake analysis."
+                )
+            st.stop()
+
         if res["error"] in ["no_biometric_face", "no_biometric_video"]:
             if res["is_image"]:
                 show_biometric_upload_dialog(raw_bytes)
@@ -877,7 +944,9 @@ with tab_compare:
         if file_a is not None:
             bytes_a = file_a.read()
             res_a = run_full_scan(file_a.name, bytes_a, fusion_alpha, num_frames, threshold)
-            if res_a["error"] in ["no_biometric_face", "no_biometric_video"]:
+            if res_a["error"] == "non_photographic":
+                st.error("🎨 Illustrated / synthetic media detected in Media A; it is not classified as authentic biometric media.")
+            elif res_a["error"] in ["no_biometric_face", "no_biometric_video"]:
                 st.warning("⚠️ Media A did not pass the biometric input check. Please upload a clear camera photo, human video, or voice clip.")
             elif res_a["error"] is None:
                 if res_a["is_image"]:
@@ -904,7 +973,9 @@ with tab_compare:
         if file_b is not None:
             bytes_b = file_b.read()
             res_b = run_full_scan(file_b.name, bytes_b, fusion_alpha, num_frames, threshold)
-            if res_b["error"] in ["no_biometric_face", "no_biometric_video"]:
+            if res_b["error"] == "non_photographic":
+                st.error("🎨 Illustrated / synthetic media detected in Media B; it is not classified as authentic biometric media.")
+            elif res_b["error"] in ["no_biometric_face", "no_biometric_video"]:
                 st.warning("⚠️ Media B did not pass the biometric input check. Please upload a clear camera photo, human video, or voice clip.")
             elif res_b["error"] is None:
                 if res_b["is_image"]:
