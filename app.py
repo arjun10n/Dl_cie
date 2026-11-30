@@ -522,8 +522,14 @@ def run_full_scan(file_name: str, raw_bytes: bytes, fusion_alpha: float, num_fra
             "sha256": sha256_short,
         }
 
+    # Disjunctive (OR-Gate) Multimodal Fusion:
+    # Prevents a real voice (0%) from canceling out a face-swap deepfake (55%+) or vice versa.
     if v_prob is not None and a_prob is not None:
-        final_prob = fusion_alpha * v_prob + (1.0 - fusion_alpha) * a_prob
+        blended_prob = fusion_alpha * v_prob + (1.0 - fusion_alpha) * a_prob
+        if max(v_prob, a_prob) >= threshold:
+            final_prob = max(blended_prob, max(v_prob, a_prob))
+        else:
+            final_prob = blended_prob
     elif v_prob is not None:
         final_prob = v_prob
     else:
@@ -596,7 +602,7 @@ def run_full_scan(file_name: str, raw_bytes: bytes, fusion_alpha: float, num_fra
             higher_part = "voice audio" if a_prob > v_prob else "face visuals"
             lower_part = "face visuals" if a_prob > v_prob else "voice audio"
             facts.append(
-                f"<b>⚠️ Cross-Modal Mismatch Warning:</b> The {higher_part} looks synthetic while the {lower_part} looks real—this often happens when a real video is dubbed with an AI voice (or vice versa)."
+                f"<b>⚠️ Cross-Modal Mismatch Warning:</b> The {higher_part} looks synthetic while the {lower_part} looks real—this indicates a single-stream attack (e.g., face-swap with original audio or AI voice-dub over real footage)."
             )
         else:
             facts.append(
@@ -606,8 +612,8 @@ def run_full_scan(file_name: str, raw_bytes: bytes, fusion_alpha: float, num_fra
     # 2. Actionable Next-Step Suggestions
     suggestions = []
     if cross_modal_mismatch:
-        suggestions.append("Inspect the **2-Second Audio Timeline** chart below to pinpoint the exact seconds where synthetic voice cloning occurs.")
-        suggestions.append("Verify whether the lip movements match the spoken words, as this pattern strongly indicates an AI voice-dub over real footage.")
+        suggestions.append("Inspect both the **Grad-CAM Heatmap** and **2-Second Audio Timeline** below to confirm which stream was manipulated.")
+        suggestions.append("Verify lip-to-speech synchronization, as single-stream manipulation typically alters only the face or only the voice track.")
     elif is_image:
         suggestions.append("For biometric analysis, upload an original camera photo with a clear, unobstructed face. A low AI-risk score is not proof of authenticity.")
     elif confidence_pct < 75:
@@ -1083,8 +1089,8 @@ with tab_learn:
 - **Voice Activity Detection (RMS Gate):** Filters out silent or muted recordings before spectral normalization.
 - **2-Second Windowing + STFT:** Splits `16 kHz` mono speech into 2-second clips, applies Short-Time Fourier Transform, maps frequencies to the perceptual Mel scale, and converts power to decibels (`dB`).
 
-    ### 3. Multimodal Late Decision Fusion & Cross-Modal Mismatch Check
-- **Equation:** $P_{\\text{final}} = \\alpha P_{\\text{video}} + (1 - \\alpha) P_{\\text{audio}}$
+    ### 3. Disjunctive (OR-Gate) Multimodal Late Fusion & Mismatch Check
+- **Equation:** $P_{\\text{blend}} = \\alpha P_{\\text{video}} + (1 - \\alpha) P_{\\text{audio}}$; if $\\max(P_{\\text{video}}, P_{\\text{audio}}) \\ge \\tau$, $P_{\\text{final}} = \\max(P_{\\text{blend}}, P_{\\text{video}}, P_{\\text{audio}})$ so a clean audio track never cancels out a face-swap deepfake.
 - Automatically detects when one modality is real and the other is synthetic ($|P_{\\text{video}} - P_{\\text{audio}}| \\ge 0.45$).
 
     ### 4. Explainable AI — Grad-CAM & 2D FFT Spectrum
