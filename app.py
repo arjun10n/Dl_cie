@@ -138,9 +138,9 @@ st.markdown("""
 
     /* Larger Buttons */
     .stButton > button, .stDownloadButton > button {
-        font-size: 1.05rem !important;
+        font-size: 1.02rem !important;
         font-weight: 600 !important;
-        padding: 0.6rem 1.3rem !important;
+        padding: 0.58rem 1.2rem !important;
         border-radius: 10px !important;
     }
 
@@ -200,20 +200,33 @@ st.markdown("""
         line-height: 1.5;
     }
 
-    /* Plain-English Facts Box */
+    /* Plain-English Facts & Suggestions Boxes */
     .facts-box {
         background-color: #1A1612;
         border: 1px solid rgba(217, 155, 82, 0.35);
         border-radius: 14px;
-        padding: 1.4rem 1.7rem;
-        margin-top: 1rem;
+        padding: 1.35rem 1.65rem;
+        margin-top: 0.9rem;
+        margin-bottom: 1.1rem;
+    }
+    .tips-box {
+        background-color: #161A1E;
+        border: 1px solid rgba(56, 189, 248, 0.35);
+        border-radius: 14px;
+        padding: 1.3rem 1.65rem;
         margin-bottom: 1.2rem;
     }
     .facts-title {
-        font-size: 1.22rem;
+        font-size: 1.2rem;
         font-weight: 800;
         color: #F0C996;
-        margin-bottom: 0.65rem;
+        margin-bottom: 0.6rem;
+    }
+    .tips-title {
+        font-size: 1.18rem;
+        font-weight: 800;
+        color: #7DD3FC;
+        margin-bottom: 0.6rem;
     }
     .facts-list {
         margin: 0;
@@ -221,8 +234,8 @@ st.markdown("""
         color: #E5DED4;
     }
     .facts-list li {
-        margin-bottom: 0.5rem;
-        font-size: 1.05rem;
+        margin-bottom: 0.48rem;
+        font-size: 1.04rem;
     }
 
     /* Larger Metric Tiles */
@@ -244,6 +257,12 @@ st.markdown("""
 
 if "scan_history" not in st.session_state:
     st.session_state.scan_history = []
+if "cfg_threshold" not in st.session_state:
+    st.session_state.cfg_threshold = 0.50
+if "cfg_alpha" not in st.session_state:
+    st.session_state.cfg_alpha = 0.60
+if "cfg_frames" not in st.session_state:
+    st.session_state.cfg_frames = 8
 
 
 @st.cache_resource
@@ -287,21 +306,41 @@ def has_voice_activity(audio_path: str, min_rms: float = 0.005) -> bool:
 
 
 def is_photorealistic_face(rgb_crop: np.ndarray) -> bool:
-    """Rejects flat-color posters, cartoons, and monochrome illustrations."""
-    hsv = cv2.cvtColor(rgb_crop, cv2.COLOR_RGB2HSV)
-    hist_h = cv2.calcHist([hsv], [0], None, [36], [0, 180])
-    # Duotone posters concentrate >80% of pixels in 1-2 narrow hues
-    top2_hue_ratio = float(np.sort(hist_h.flatten())[-2:].sum() / (hist_h.sum() + 1e-8))
+    """
+    Verifies biological human skin chromaticity in YCrCb space and rejects
+    stylized duotone posters, cartoons, and vector illustrations.
+    """
+    # 1. Biological human skin-tone check in YCrCb color space (133<=Cr<=173, 77<=Cb<=127)
+    ycrcb = cv2.cvtColor(rgb_crop, cv2.COLOR_RGB2YCrCb)
+    _, cr, cb = cv2.split(ycrcb)
+    skin_mask = (cr >= 133) & (cr <= 173) & (cb >= 77) & (cb <= 127)
+    skin_ratio = float(np.mean(skin_mask))
 
-    # Vector art / posters have large patches of zero-gradient solid ink
+    # 2. Vector ink / flat solid color check using Sobel gradients
     gray = cv2.cvtColor(rgb_crop, cv2.COLOR_RGB2GRAY)
     gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
     gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
     flat_pixel_ratio = float(np.mean(np.sqrt(gx**2 + gy**2) < 4.0))
 
-    if flat_pixel_ratio > 0.42 or top2_hue_ratio > 0.80:
+    # Real human portraits have >= 25% biological skin pixels and natural camera grain
+    if skin_ratio < 0.25 or flat_pixel_ratio > 0.45:
         return False
     return True
+
+
+def compute_fft_spectrum(rgb_face: np.ndarray):
+    """Generates a 2D FFT log-magnitude spectrum to expose GAN grid artifacts."""
+    gray = cv2.cvtColor(rgb_face, cv2.COLOR_RGB2GRAY)
+    f = np.fft.fft2(gray)
+    fshift = np.fft.fftshift(f)
+    magnitude = 20 * np.log(np.abs(fshift) + 1e-8)
+
+    fig, ax = plt.subplots(figsize=(3.4, 3.4))
+    fig.patch.set_facecolor("#1A1612")
+    ax.imshow(magnitude, cmap="magma")
+    ax.axis("off")
+    plt.tight_layout(pad=0)
+    return fig
 
 
 def analyze_single_image(image_bytes: bytes):
@@ -332,7 +371,7 @@ def analyze_single_image(image_bytes: bytes):
 
 
 def run_full_scan(file_name: str, raw_bytes: bytes, fusion_alpha: float, num_frames: int, threshold: float):
-    """Runs complete multimodal scan and strictly rejects non-biometric media."""
+    """Runs complete multimodal scan, strictly gates non-biometric media, and builds actionable insights."""
     t_start = time.perf_counter()
     suffix = os.path.splitext(file_name)[1].lower()
     sha256_short = hashlib.sha256(raw_bytes).hexdigest()[:16].upper()
@@ -415,9 +454,8 @@ def run_full_scan(file_name: str, raw_bytes: bytes, fusion_alpha: float, num_fra
     is_fake = final_prob >= threshold
     confidence_pct = final_prob * 100 if is_fake else (1.0 - final_prob) * 100
 
-    # Build Plain-English Factual Explanation
+    # 1. Plain-English Factual Explanation
     facts = []
-
     if confidence_pct >= 90:
         facts.append(
             f"<b>High Certainty ({confidence_pct:.1f}%):</b> Almost every scanned sample gave the exact same signal, leaving very little doubt."
@@ -465,9 +503,11 @@ def run_full_scan(file_name: str, raw_bytes: bytes, fusion_alpha: float, num_fra
     elif is_video and silent_audio_flag:
         facts.append("<b>Audio Track Note:</b> This video had no audible speech, so the verdict is based 100% on visual face analysis.")
 
+    cross_modal_mismatch = False
     if v_prob is not None and a_prob is not None:
         diff = abs(v_prob - a_prob)
         if diff >= 0.45:
+            cross_modal_mismatch = True
             higher_part = "voice audio" if a_prob > v_prob else "face visuals"
             lower_part = "face visuals" if a_prob > v_prob else "voice audio"
             facts.append(
@@ -477,6 +517,20 @@ def run_full_scan(file_name: str, raw_bytes: bytes, fusion_alpha: float, num_fra
             facts.append(
                 "<b>Audio-Visual Agreement:</b> Both the face scanner and voice scanner independently reached the same conclusion."
             )
+
+    # 2. Actionable Next-Step Suggestions
+    suggestions = []
+    if cross_modal_mismatch:
+        suggestions.append("Inspect the **2-Second Audio Timeline** chart below to pinpoint the exact seconds where synthetic voice cloning occurs.")
+        suggestions.append("Verify whether the lip movements match the spoken words, as this pattern strongly indicates an AI voice-dub over real footage.")
+    elif confidence_pct < 75:
+        suggestions.append("Because confidence is moderate, open **Side-by-Side A/B Comparator** and compare this file against a verified real clip of the same person.")
+        suggestions.append("If this video was forwarded on WhatsApp or Instagram, try switching to the **WhatsApp / Social Media** preset in the settings bar above.")
+    elif is_fake:
+        suggestions.append("Check the **Grad-CAM Heatmap** below—red glow around the mouth, nose bridge, or jawline confirms where synthetic face-blending occurred.")
+        suggestions.append("Download the **CSV Forensic Report** in Tab 3 to preserve the SHA-256 file fingerprint and risk scores for documentation.")
+    else:
+        suggestions.append("All checked biometric markers look authentic. For maximum certainty on critical media, test an uncompressed original file rather than a screen recording.")
 
     return {
         "error": None,
@@ -494,6 +548,7 @@ def run_full_scan(file_name: str, raw_bytes: bytes, fusion_alpha: float, num_fra
         "chunk_probs": chunk_probs,
         "log_mel_img": log_mel_img,
         "facts": facts,
+        "suggestions": suggestions,
         "sha256": sha256_short,
     }
 
@@ -524,7 +579,7 @@ a_status_text = "VOICE: MEL-CNN ACTIVE" if a_loaded else "VOICE: DEMO MODE"
 
 st.markdown(f"""
 <div class="dune-hero">
-    <div class="dune-kicker">MULTIMODAL BIOMETRIC MEDIA VERIFICATION // PROJECT TRUTHSAYER</div>
+    <div class="dune-kicker">MULTIMODAL BIOMETRIC MEDIA VERIFICATION // PROJECT TRUTHSAYER // BUILD v2.4</div>
     <div class="dune-title">DEEPGUARD — AI REALITY &amp; DEEPFAKE DETECTOR</div>
     <div class="dune-sub">
         Separating authentic human expression from synthetic deception. Upload any human video, portrait photo, or voice recording
@@ -533,31 +588,46 @@ st.markdown(f"""
     <div class="dune-pills">
         <span class="ibad-pill">● {v_status_text}</span>
         <span class="ibad-pill">● {a_status_text}</span>
-        <span class="spice-pill">BIOMETRIC DOMAIN GUARD ACTIVE</span>
+        <span class="spice-pill">YCrCb BIOMETRIC GATE ACTIVE</span>
         <span class="spice-pill">SCANS COMPLETED: {len(st.session_state.scan_history)}</span>
     </div>
 </div>
 """, unsafe_allow_html=True)
 
 # ---------------- Simple, Self-Explaining Calibration Settings ----------------
-with st.expander("⚙️ Detection Sensitivity Settings (Simple Guide)", expanded=False):
-    st.caption("Adjust how strict the detector should be. Leave at default values for balanced everyday accuracy.")
+with st.expander("⚙️ Detection Sensitivity Settings & 1-Click Presets", expanded=False):
+    st.markdown("**Quick 1-Click Forensic Presets:**")
+    p_col1, p_col2, p_col3 = st.columns(3)
+    if p_col1.button("📱 WhatsApp / Social Media Mode", use_container_width=True):
+        st.session_state.cfg_threshold = 0.40
+        st.session_state.cfg_alpha = 0.70
+        st.session_state.cfg_frames = 10
+    if p_col2.button("⚖️ Balanced Standard Mode (Default)", use_container_width=True):
+        st.session_state.cfg_threshold = 0.50
+        st.session_state.cfg_alpha = 0.60
+        st.session_state.cfg_frames = 8
+    if p_col3.button("🛡️ Strict High-Certainty Mode", use_container_width=True):
+        st.session_state.cfg_threshold = 0.70
+        st.session_state.cfg_alpha = 0.50
+        st.session_state.cfg_frames = 12
+
+    st.markdown("---")
     c_set1, c_set2, c_set3 = st.columns(3, gap="large")
 
     with c_set1:
         threshold = st.slider(
             "1. Strictness Level (Alert Cutoff)",
-            0.10, 0.90, 0.50, 0.05,
+            0.10, 0.90, st.session_state.cfg_threshold, 0.05,
         )
         st.caption(
-            "• **Decrease (e.g., 0.30):** More sensitive — catches subtle or compressed fakes easily, but might occasionally flag blurry real videos.\n"
-            "• **Increase (e.g., 0.75):** More relaxed — only flags media when the AI is heavily obvious."
+            "• **Decrease (e.g., 0.35):** More sensitive — catches compressed fakes easily, but may flag blurry real videos.\n"
+            "• **Increase (e.g., 0.75):** More relaxed — only flags media when AI manipulation is heavily obvious."
         )
 
     with c_set2:
         fusion_alpha = st.slider(
             "2. Face vs. Voice Priority",
-            0.0, 1.0, 0.60, 0.05,
+            0.0, 1.0, st.session_state.cfg_alpha, 0.05,
         )
         st.caption(
             "• **Increase (closer to 1.0):** Trusts **face visuals** more than voice (best when audio has loud background noise).\n"
@@ -567,10 +637,10 @@ with st.expander("⚙️ Detection Sensitivity Settings (Simple Guide)", expande
     with c_set3:
         num_frames = st.slider(
             "3. Video Frames Checked",
-            4, 16, 8, 2,
+            4, 16, st.session_state.cfg_frames, 2,
         )
         st.caption(
-            "• **Increase (e.g., 14–16):** Scans more moments across the video for higher accuracy, but takes ~0.5 seconds longer.\n"
+            "• **Increase (e.g., 14–16):** Scans more moments across the video for higher accuracy, taking ~0.5s longer.\n"
             "• **Decrease (e.g., 4–6):** Gives a near-instant scan for longer videos."
         )
 
@@ -593,7 +663,7 @@ with tab_check:
     if uploaded_file is not None:
         raw_bytes = uploaded_file.read()
 
-        with st.spinner("Checking biometric presence, facial textures, and voice harmonics..."):
+        with st.spinner("Checking biometric skin tones, facial textures, and voice harmonics..."):
             res = run_full_scan(uploaded_file.name, raw_bytes, fusion_alpha, num_frames, threshold)
 
         if res["error"] in ["no_biometric_face", "no_biometric_video"]:
@@ -610,8 +680,8 @@ with tab_check:
                     <div class="verdict-heading">No Real Human Found — Please Upload Human Media</div>
                     <div class="verdict-body">
                         DeepGuard is a <b>biometric deepfake detector</b> trained strictly on real human faces and human speech.
-                        This file appears to be a stylized poster, cartoon, illustration, or non-human scene.<br><br>
-                        <b>Please upload a camera photo, video of a real person, or a human voice clip.</b>
+                        This file failed our biological skin-tone &amp; camera-texture gate (it appears to be a stylized poster, cartoon, or non-human scene).<br><br>
+                        <b>Please upload a camera photo, talking-head video of a real person, or a human voice clip.</b>
                     </div>
                 </div>
                 """, unsafe_allow_html=True)
@@ -683,6 +753,15 @@ with tab_check:
             </div>
             """, unsafe_allow_html=True)
 
+            # Actionable Next-Step Suggestions Card
+            tips_html = "".join([f"<li>{tip}</li>" for tip in res["suggestions"]])
+            st.markdown(f"""
+            <div class="tips-box">
+                <div class="tips-title">🧭 Recommended Next Steps</div>
+                <ul class="facts-list">{tips_html}</ul>
+            </div>
+            """, unsafe_allow_html=True)
+
             m1, m2, m3, m4 = st.columns(4)
             m1.metric("Overall AI Risk", f"{res['final_prob']*100:.1f}%", "High Risk" if res["is_fake"] else "Authentic", delta_color="inverse")
             m2.metric("Face Score", f"{res['v_prob']*100:.1f}% AI" if res["v_prob"] is not None else "N/A")
@@ -703,13 +782,16 @@ with tab_check:
         ev1, ev2 = st.columns(2, gap="large")
 
         with ev1:
-            st.markdown("**1. Face Attention Heatmap (Grad-CAM)**")
-            st.caption("Red/yellow glow shows the exact facial spots (eyes, mouth, jawline) that looked most suspicious to the AI.")
+            st.markdown("**1. Face Attention Heatmap (Grad-CAM) & 2D FFT Spectrum**")
+            st.caption("Left: Cropped face | Center: Grad-CAM manipulation focus | Right: 2D FFT frequency grid.")
             if res["cam_overlays"]:
                 for idx, p, orig, overlay in res["cam_overlays"]:
-                    c1, c2 = st.columns(2)
-                    c1.image(orig, caption=f"Cropped Face #{idx+1}", use_container_width=True)
-                    c2.image(overlay, caption=f"AI Focus Map ({p*100:.1f}% AI)", use_container_width=True)
+                    c1, c2, c3 = st.columns(3)
+                    c1.image(orig, caption=f"Face #{idx+1}", use_container_width=True)
+                    c2.image(overlay, caption=f"Grad-CAM ({p*100:.1f}%)", use_container_width=True)
+                    fft_fig = compute_fft_spectrum(orig)
+                    c3.pyplot(fft_fig)
+                    plt.close(fft_fig)
             else:
                 st.info("Upload a video or portrait photo to inspect facial heatmaps.")
 
@@ -808,7 +890,7 @@ with tab_learn:
     st.markdown("""
     ### 1. Spatial Stream — EfficientNet-B0 (Video & Photos)
     * **Compound Scaling:** Balances network depth ($d$), channel width ($w$), and resolution ($r$) simultaneously (~4.0M parameters) for rapid CPU inference.
-    * **Biometric Domain Guard:** Detects human faces and filters out flat-color posters, cartoons, or non-human objects before inference using HSV hue concentration and Sobel gradient variance.
+    * **YCrCb Biometric Domain Guard:** Verifies biological skin chromaticity ($133 \\le Cr \\le 173, 77 \\le Cb \\le 127$) and Sobel edge variance before running neural inference to reject stylized posters, cartoons, and non-human objects.
 
     ### 2. Acoustic Stream — Log-Mel Spectrogram + 2D CNN (Voice)
     * **Voice Activity Detection (RMS Gate):** Filters out silent or muted recordings before spectral normalization.
@@ -818,7 +900,7 @@ with tab_learn:
     * **Equation:** $P_{\\text{final}} = \\alpha P_{\\text{video}} + (1 - \\alpha) P_{\\text{audio}}$
     * Automatically detects when one modality is real and the other is synthetic ($|P_{\\text{video}} - P_{\\text{audio}}| \\ge 0.45$).
 
-    ### 4. Explainable AI — Grad-CAM
-    * **Equation:** $\\alpha_k = \\frac{1}{Z}\\sum_i\\sum_j \\frac{\\partial y}{\\partial A_{ij}^k}, \\quad L_{\\text{Grad-CAM}} = \\text{ReLU}(\\sum_k \\alpha_k A^k)$
-    * Projects gradients from the final convolutional layer (`backbone.features[-1]`) back onto the face crop to highlight manipulated regions.
+    ### 4. Explainable AI — Grad-CAM & 2D FFT Spectrum
+    * **Grad-CAM Equation:** $\\alpha_k = \\frac{1}{Z}\\sum_i\\sum_j \\frac{\\partial y}{\\partial A_{ij}^k}, \\quad L_{\\text{Grad-CAM}} = \\text{ReLU}(\\sum_k \\alpha_k A^k)$
+    * **2D FFT Frequency Analysis:** Transforms cropped facial patches into the frequency domain via 2D Fast Fourier Transform to expose periodic upsampling artifacts left by generative networks.
     """)
