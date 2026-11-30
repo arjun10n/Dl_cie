@@ -262,7 +262,7 @@ if "cfg_threshold" not in st.session_state:
 if "cfg_alpha" not in st.session_state:
     st.session_state.cfg_alpha = 0.60
 if "cfg_frames" not in st.session_state:
-    st.session_state.cfg_frames = 8
+    st.session_state.cfg_frames = 12
 
 
 @st.cache_resource
@@ -487,7 +487,10 @@ def run_full_scan(file_name: str, raw_bytes: bytes, fusion_alpha: float, num_fra
                 with torch.no_grad():
                     probs = torch.sigmoid(v_model(batch).squeeze(1)).numpy()
                 frame_probs = probs.tolist()
-                v_prob = float(np.mean(probs))
+                # Top-3 Peak Frame Pooling: prevents clean frames from diluting deepfake glitches
+                sorted_probs = np.sort(probs)[::-1]
+                top_k = sorted_probs[:min(3, len(sorted_probs))]
+                v_prob = float(0.75 * np.mean(top_k) + 0.25 * np.mean(probs))
                 for idx in np.argsort(probs)[::-1][:2]:
                     ov = gradcam.generate(v_tensors[idx].unsqueeze(0), v_faces[idx])
                     cam_overlays.append((idx, float(probs[idx]), v_faces[idx], ov))
@@ -556,7 +559,7 @@ def run_full_scan(file_name: str, raw_bytes: bytes, fusion_alpha: float, num_fra
             fake_frames = sum(1 for p in frame_probs if p >= threshold)
             if v_prob >= threshold:
                 facts.append(
-                    f"<b>Face & Skin Texture Clues:</b> {fake_frames} out of {len(frame_probs)} video frames showed unnatural skin smoothing, pixel blending around the jawline/eyes, or lighting mismatches ({v_prob*100:.1f}% AI risk)."
+                    f"<b>Face & Skin Texture Clues:</b> {fake_frames} out of {len(frame_probs)} video frames showed unnatural skin smoothing, pixel blending around the jawline/eyes, or lighting mismatches ({v_prob*100:.1f}% peak-weighted AI risk)."
                 )
             else:
                 facts.append(
@@ -685,15 +688,15 @@ with st.expander("⚙️ Detection Sensitivity Settings & 1-Click Presets", expa
     if p_col1.button("📱 WhatsApp / Social Media Mode", use_container_width=True):
         st.session_state.cfg_threshold = 0.40
         st.session_state.cfg_alpha = 0.70
-        st.session_state.cfg_frames = 10
+        st.session_state.cfg_frames = 14
     if p_col2.button("⚖️ Balanced Standard Mode (Default)", use_container_width=True):
         st.session_state.cfg_threshold = 0.50
         st.session_state.cfg_alpha = 0.60
-        st.session_state.cfg_frames = 8
+        st.session_state.cfg_frames = 12
     if p_col3.button("🛡️ Strict High-Certainty Mode", use_container_width=True):
         st.session_state.cfg_threshold = 0.70
         st.session_state.cfg_alpha = 0.50
-        st.session_state.cfg_frames = 12
+        st.session_state.cfg_frames = 16
 
     st.markdown("---")
     c_set1, c_set2, c_set3 = st.columns(3, gap="large")
@@ -1073,6 +1076,7 @@ with tab_learn:
     st.markdown("""
     ### 1. Spatial Stream — EfficientNet-B0 (Video & Photos)
 - **Compound Scaling:** Balances network depth ($d$), channel width ($w$), and resolution ($r$) simultaneously (~4.0M parameters) for rapid CPU inference.
+- **Top-3 Peak Frame Pooling:** Aggregates the top-3 highest-risk frames ($0.75 \\cdot \\bar{P}_{\\text{top3}} + 0.25 \\cdot \\bar{P}_{\\text{all}}$) so brief deepfake blending glitches are not diluted by clean frames.
 - **YCrCb Biometric Domain Guard:** Verifies biological skin chromaticity ($133 \\le Cr \\le 173, 77 \\le Cb \\le 127$) and Sobel edge variance before running neural inference to reject stylized posters, cartoons, and non-human objects.
 
     ### 2. Acoustic Stream — Log-Mel Spectrogram + 2D CNN (Voice)
