@@ -277,6 +277,23 @@ def has_voice_activity(audio_path: str, min_rms: float = 0.005) -> bool:
         return True
 
 
+def is_photorealistic_face(rgb_crop: np.ndarray) -> bool:
+    """Distinguishes real camera skin photos from flat-color posters/cartoons."""
+    hsv = cv2.cvtColor(rgb_crop, cv2.COLOR_RGB2HSV)
+    hist_h = cv2.calcHist([hsv], [0], None, [36], [0, 180])
+    dominant_ratio = float(hist_h.max() / (hist_h.sum() + 1e-8))
+
+    gray = cv2.cvtColor(rgb_crop, cv2.COLOR_RGB2GRAY)
+    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+    grad_mag = np.sqrt(gx**2 + gy**2)
+    flat_pixel_ratio = float(np.mean(grad_mag < 4.0))
+
+    if flat_pixel_ratio > 0.55 or dominant_ratio > 0.65:
+        return False
+    return True
+
+
 def analyze_single_image(image_bytes: bytes):
     arr = np.frombuffer(image_bytes, np.uint8)
     bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
@@ -290,7 +307,7 @@ def analyze_single_image(image_bytes: bytes):
         pad_w, pad_h = int(0.2 * w), int(0.2 * h)
         face_crop = rgb[max(0, y - pad_h):min(h_img, y + h + pad_h),
                         max(0, x - pad_w):min(w_img, x + w + pad_w)]
-        face_found = True
+        face_found = is_photorealistic_face(face_crop)
     else:
         side = min(h_img, w_img)
         face_crop = rgb[(h_img - side)//2:(h_img + side)//2,
@@ -412,7 +429,7 @@ def run_full_scan(file_name: str, raw_bytes: bytes, fusion_alpha: float, num_fra
         else:
             if not face_found:
                 facts.append(
-                    "<b>Out-of-Scope Media Warning:</b> No real human face was detected—DeepGuard is trained for human face & voice forensics, not posters, cartoons, or graphic illustrations."
+                    "<b>Out-of-Scope Media Warning:</b> No real photographic human face was detected—DeepGuard is trained for camera face & voice forensics, not stylized posters, cartoons, or graphic illustrations."
                 )
             elif v_prob >= threshold:
                 facts.append(
@@ -579,8 +596,8 @@ with tab_check:
 
         if res["is_image"] and not res["face_found"]:
             st.warning(
-                "⚠️ **No Real Human Face Detected:** DeepGuard is calibrated specifically for human face & voice forensics—"
-                "results on movie posters, cartoons, or graphic illustrations may not be reliable."
+                "⚠️ **No Real Photographic Face Detected:** This appears to be a stylized poster, cartoon, or non-face image. "
+                "DeepGuard is trained specifically for camera human face & voice forensics, so results on artwork are not reliable."
             )
 
         col_preview, col_result = st.columns([1.0, 1.4], gap="large")
@@ -606,7 +623,7 @@ with tab_check:
                 "Face AI %": f"{res['v_prob']*100:.1f}%" if res["v_prob"] is not None else "—",
                 "Voice AI %": f"{res['a_prob']*100:.1f}%" if res["a_prob"] is not None else "—",
                 "AI Risk": f"{res['final_prob']*100:.1f}%",
-                "Verdict": "AI-Generated" if res["is_fake"] else "Authentic",
+                "Verdict": "Out-of-Scope Artwork" if (res["is_image"] and not res["face_found"]) else ("AI-Generated" if res["is_fake"] else "Authentic"),
                 "SHA-256": res["sha256"],
                 "Speed": f"{res['latency_ms']} ms",
             })
@@ -700,7 +717,7 @@ with tab_compare:
             res_a = run_full_scan(file_a.name, bytes_a, fusion_alpha, num_frames, threshold)
             if res_a["error"] is None:
                 if res_a["is_image"] and not res_a["face_found"]:
-                    st.warning("⚠️ No real human face detected in Media A—poster/illustration results may not be reliable.")
+                    st.warning("⚠️ No real photographic face detected in Media A—poster/illustration results may not be reliable.")
                 if res_a["is_fake"]:
                     st.error(f"🚨 AI-Generated ({res_a['confidence_pct']:.1f}% Confidence | Risk: {res_a['final_prob']*100:.1f}%)")
                 else:
@@ -725,7 +742,7 @@ with tab_compare:
             res_b = run_full_scan(file_b.name, bytes_b, fusion_alpha, num_frames, threshold)
             if res_b["error"] is None:
                 if res_b["is_image"] and not res_b["face_found"]:
-                    st.warning("⚠️ No real human face detected in Media B—poster/illustration results may not be reliable.")
+                    st.warning("⚠️ No real photographic face detected in Media B—poster/illustration results may not be reliable.")
                 if res_b["is_fake"]:
                     st.error(f"🚨 AI-Generated ({res_b['confidence_pct']:.1f}% Confidence | Risk: {res_b['final_prob']*100:.1f}%)")
                 else:
@@ -768,7 +785,7 @@ with tab_learn:
     st.markdown("""
     ### 1. Spatial Stream — EfficientNet-B0 (Video & Photos)
     * **Compound Scaling:** Balances network depth ($d$), channel width ($w$), and resolution ($r$) simultaneously (~4.0M parameters) for rapid CPU inference.
-    * **Face ROI Cropping:** Extracts faces with a 20% border margin to capture jawline and hairline blending artifacts.
+    * **Face ROI Cropping & Photorealism Gate:** Extracts faces with a 20% border margin and filters out flat-color posters/illustrations using HSV hue concentration and Sobel gradient variance.
 
     ### 2. Acoustic Stream — Log-Mel Spectrogram + 2D CNN (Voice)
     * **Voice Activity Detection (RMS Gate):** Filters out silent or muted recordings before spectral normalization.
