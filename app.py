@@ -363,7 +363,10 @@ def run_full_scan(file_name: str, raw_bytes: bytes, fusion_alpha: float, num_fra
     if v_prob is None and a_prob is None:
         return {
             "error": "silent" if silent_audio_flag else "unreadable",
-            "is_image": is_image, "is_video": is_video, "is_audio": is_audio,
+            "is_image": is_image,
+            "is_video": is_video,
+            "is_audio": is_audio,
+            "face_found": face_found,
         }
 
     if v_prob is not None and a_prob is not None:
@@ -408,7 +411,9 @@ def run_full_scan(file_name: str, raw_bytes: bytes, fusion_alpha: float, num_fra
                 )
         else:
             if not face_found:
-                facts.append("<b>Framing Note:</b> No clear close-up face was detected, so the model analyzed the center crop—confidence may be lower than a clear portrait.")
+                facts.append(
+                    "<b>Out-of-Scope Media Warning:</b> No real human face was detected—DeepGuard is trained for human face & voice forensics, not posters, cartoons, or graphic illustrations."
+                )
             elif v_prob >= threshold:
                 facts.append(
                     f"<b>Face & Skin Texture Clues:</b> The visual scanner detected synthetic pixel patterns and blending seams on the face ({v_prob*100:.1f}% AI risk)—check the red zones in the Grad-CAM map below."
@@ -451,6 +456,7 @@ def run_full_scan(file_name: str, raw_bytes: bytes, fusion_alpha: float, num_fra
         "is_image": is_image,
         "is_video": is_video,
         "is_audio": is_audio,
+        "face_found": face_found,
         "v_prob": v_prob,
         "a_prob": a_prob,
         "final_prob": final_prob,
@@ -571,6 +577,12 @@ with tab_check:
             st.error("Unable to read frames or audio from this file. Please try a standard .mp4, .wav, .mp3, or .jpg file.")
             st.stop()
 
+        if res["is_image"] and not res["face_found"]:
+            st.warning(
+                "⚠️ **No Real Human Face Detected:** DeepGuard is calibrated specifically for human face & voice forensics—"
+                "results on movie posters, cartoons, or graphic illustrations may not be reliable."
+            )
+
         col_preview, col_result = st.columns([1.0, 1.4], gap="large")
 
         with col_preview:
@@ -687,6 +699,8 @@ with tab_compare:
             bytes_a = file_a.read()
             res_a = run_full_scan(file_a.name, bytes_a, fusion_alpha, num_frames, threshold)
             if res_a["error"] is None:
+                if res_a["is_image"] and not res_a["face_found"]:
+                    st.warning("⚠️ No real human face detected in Media A—poster/illustration results may not be reliable.")
                 if res_a["is_fake"]:
                     st.error(f"🚨 AI-Generated ({res_a['confidence_pct']:.1f}% Confidence | Risk: {res_a['final_prob']*100:.1f}%)")
                 else:
@@ -710,6 +724,8 @@ with tab_compare:
             bytes_b = file_b.read()
             res_b = run_full_scan(file_b.name, bytes_b, fusion_alpha, num_frames, threshold)
             if res_b["error"] is None:
+                if res_b["is_image"] and not res_b["face_found"]:
+                    st.warning("⚠️ No real human face detected in Media B—poster/illustration results may not be reliable.")
                 if res_b["is_fake"]:
                     st.error(f"🚨 AI-Generated ({res_b['confidence_pct']:.1f}% Confidence | Risk: {res_b['final_prob']*100:.1f}%)")
                 else:
