@@ -237,6 +237,20 @@ def load_models():
 v_model, a_model, gradcam, v_loaded, a_loaded = load_models()
 
 
+def has_voice_activity(audio_path: str, min_rms: float = 0.005) -> bool:
+    """Checks RMS signal energy so muted/silent clips aren't misclassified."""
+    try:
+        y, _ = sf.read(audio_path)
+        if y.ndim > 1:
+            y = np.mean(y, axis=1)
+        if len(y) == 0:
+            return False
+        rms = float(np.sqrt(np.mean(np.square(y))))
+        return rms >= min_rms
+    except Exception:
+        return True
+
+
 def analyze_single_image(image_bytes: bytes):
     arr = np.frombuffer(image_bytes, np.uint8)
     bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
@@ -304,7 +318,7 @@ st.markdown(f"""
 </div>
 """, unsafe_allow_html=True)
 
-# ---------------- Top Calibration Bar (Replaces Cramped Left Sidebar) ----------------
+# ---------------- Top Calibration Bar ----------------
 with st.expander("⚙️ Model Calibration & Sensitivity Settings", expanded=False):
     c_set1, c_set2, c_set3 = st.columns(3, gap="large")
     with c_set1:
@@ -365,6 +379,7 @@ with tab_check:
         v_prob, a_prob = None, None
         cam_overlays, frame_probs, chunk_probs = [], [], []
         log_mel_img = None
+        silent_audio_flag = False
 
         with st.spinner("Scanning facial textures and acoustic harmonics..."):
             if is_image:
@@ -390,12 +405,15 @@ with tab_check:
 
                 audio_path = extract_audio_from_video(media_path) if is_video else media_path
                 if audio_path:
-                    mel_batch, log_mel_img = audio_to_mel_chunks(audio_path)
-                    if mel_batch is not None:
-                        with torch.no_grad():
-                            a_probs = torch.sigmoid(a_model(mel_batch).squeeze(1)).numpy()
-                            chunk_probs = a_probs.tolist()
-                            a_prob = float(np.mean(a_probs))
+                    if not has_voice_activity(audio_path):
+                        silent_audio_flag = True
+                    else:
+                        mel_batch, log_mel_img = audio_to_mel_chunks(audio_path)
+                        if mel_batch is not None:
+                            with torch.no_grad():
+                                a_probs = torch.sigmoid(a_model(mel_batch).squeeze(1)).numpy()
+                                chunk_probs = a_probs.tolist()
+                                a_prob = float(np.mean(a_probs))
                     if is_video and os.path.exists(audio_path):
                         os.remove(audio_path)
 
@@ -409,12 +427,15 @@ with tab_check:
         elif v_prob is not None:
             final_prob = v_prob
             if not is_image:
-                explanation = "Analyzed face visuals only (no audio stream found in video)."
+                explanation = "Analyzed face visuals only (no audible speech found in audio track)."
         elif a_prob is not None:
             final_prob = a_prob
             explanation = "Analyzed voice frequencies across 2-second speech windows."
         else:
-            st.error("Unable to read frames or audio from this file.")
+            if silent_audio_flag:
+                st.warning("⚠️ No speech detected in this audio file (recording is silent). Please upload a clip with audible voice.")
+            else:
+                st.error("Unable to read frames or audio from this file.")
             st.stop()
 
         latency_ms = int((time.perf_counter() - t_start) * 1000)
@@ -495,7 +516,7 @@ with tab_check:
                 st.pyplot(fig)
                 plt.close(fig)
             else:
-                st.info("No audio stream found in this file.")
+                st.info("No audible speech stream found in this file.")
 
         # Robustness Lab
         if is_image or is_audio:
@@ -543,15 +564,20 @@ with tab_live:
             with tempfile.NamedTemporaryFile(delete=False, suffix=".wav") as tmp_mic:
                 tmp_mic.write(mic_audio.read())
                 mic_path = tmp_mic.name
-            mel_b, _ = audio_to_mel_chunks(mic_path)
-            os.remove(mic_path)
-            if mel_b is not None:
-                with torch.no_grad():
-                    mic_prob = float(torch.sigmoid(a_model(mel_b).squeeze(1)).mean().item())
-                if mic_prob >= threshold:
-                    st.error(f"🚨 Flagged as AI ({mic_prob*100:.1f}% AI risk)")
-                else:
-                    st.success(f"✅ Verified Real Human Voice ({(1-mic_prob)*100:.1f}% real confidence)")
+
+            if not has_voice_activity(mic_path):
+                os.remove(mic_path)
+                st.warning("⚠️ No speech detected (recording is silent or microphone is muted). Please speak clearly and try again.")
+            else:
+                mel_b, _ = audio_to_mel_chunks(mic_path)
+                os.remove(mic_path)
+                if mel_b is not None:
+                    with torch.no_grad():
+                        mic_prob = float(torch.sigmoid(a_model(mel_b).squeeze(1)).mean().item())
+                    if mic_prob >= threshold:
+                        st.error(f"🚨 Flagged as AI ({mic_prob*100:.1f}% AI risk)")
+                    else:
+                        st.success(f"✅ Verified Real Human Voice ({(1-mic_prob)*100:.1f}% real confidence)")
 
     with live_c2:
         st.markdown("### 2. Live Webcam Face Check")
@@ -593,6 +619,7 @@ with tab_learn:
     * **Face ROI Cropping:** Extracts faces with a 20% border margin to capture jawline and hairline blending artifacts.
 
     ### 2. Acoustic Stream — Log-Mel Spectrogram + 2D CNN (Voice)
+    * **Voice Activity Detection (RMS Gate):** Filters out silent or muted recordings before spectral normalization.
     * **2-Second Windowing + STFT:** Splits `16 kHz` mono speech into 2-second clips, applies Short-Time Fourier Transform, maps frequencies to the perceptual Mel scale, and converts power to decibels (`dB`).
     * **2D Convolutional Filters:** Detect unnatural high-frequency phase gaps and vocoder artifacts invisible to the human ear.
 
